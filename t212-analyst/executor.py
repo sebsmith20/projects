@@ -87,6 +87,10 @@ def approve_and_execute(
         )
         return False
 
+    # Resolve ticker against live/demo T212 instruments (handles e.g. BA_L_EQ -> BAl_EQ)
+    if hasattr(client, "resolve_ticker"):
+        ticker = client.resolve_ticker(ticker, proposal.get("yahoo_symbol"))
+
     # Duplicate-order check against live/demo open orders
     try:
         open_orders = client.get_open_orders()
