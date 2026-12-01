@@ -49,6 +49,7 @@ class Trading212Client:
         "account_cash": 5.0,    # max 1 req / 5s
         "orders_list": 5.0,     # max 1 req / 5s
         "orders_place": 1.0,    # conservative 1 req / 1s
+        "instruments": 50.0,    # max 1 req / 50s
     }
 
     def __init__(
@@ -73,6 +74,8 @@ class Trading212Client:
             }
         )
         self._limiter = EndpointRateLimiter()
+        self._instruments_cache: list[dict[str, Any]] | None = None
+        self._instruments_fetched_at: float = 0.0
 
     def _get(self, path: str, bucket: str, max_retries: int = 3) -> Any:
         url = f"{self.base_url}{path}"
@@ -114,6 +117,69 @@ class Trading212Client:
         """Fetch currently active/pending orders (max 1 req/5s)."""
         data = self._get("/equity/orders", bucket="orders_list")
         return list(data) if isinstance(data, list) else []
+
+    def get_instruments(self, max_age_sec: float = 21600.0) -> list[dict[str, Any]]:
+        """Fetch tradable instruments metadata (cached in memory, max 1 req/50s)."""
+        now = time.monotonic()
+        if (
+            self._instruments_cache is not None
+            and (now - self._instruments_fetched_at) < max_age_sec
+        ):
+            return self._instruments_cache
+        data = self._get("/equity/metadata/instruments", bucket="instruments")
+        instruments = list(data) if isinstance(data, list) else []
+        if instruments:
+            self._instruments_cache = instruments
+            self._instruments_fetched_at = now
+        return instruments
+
+    def resolve_ticker(self, ticker: str, yahoo_symbol: str | None = None) -> str:
+        """Validate a Trading 212 ticker against /equity/metadata/instruments and auto-resolve mismatches."""
+        if not ticker:
+            return ticker
+        try:
+            instruments = self.get_instruments()
+        except Trading212Error as exc:
+            logger.debug("Could not fetch instruments for ticker resolution (%s).", exc)
+            return ticker
+        if not instruments:
+            return ticker
+
+        exact = {str(i.get("ticker", "")) for i in instruments}
+        if ticker in exact:
+            return ticker
+
+        ys = str(yahoo_symbol or "").strip()
+        is_lse = ticker.endswith("_L_EQ") or ys.upper().endswith(".L")
+        is_us = ticker.endswith("_US_EQ") or (bool(ys) and "." not in ys)
+        base = (ys.split(".")[0] if ys else ticker.split("_")[0]).upper().rstrip(".")
+
+        candidates: list[tuple[int, str]] = []
+        for inst in instruments:
+            iticker = str(inst.get("ticker") or "")
+            if not iticker:
+                continue
+            short = str(inst.get("shortName") or "").upper().rstrip(".")
+            ccy = str(inst.get("currencyCode") or "").upper()
+            it_upper = iticker.upper()
+
+            if short == base or it_upper.startswith(f"{base}_") or it_upper.startswith(f"{base}L_"):
+                score = 0
+                if short == base:
+                    score += 10
+                if is_lse and (iticker.endswith("l_EQ") or "_L_" in it_upper or ccy in {"GBP", "GBX"}):
+                    score += 5
+                elif is_us and (iticker.endswith("_US_EQ") or ccy == "USD"):
+                    score += 5
+                candidates.append((score, iticker))
+
+        if not candidates:
+            return ticker
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        resolved = candidates[0][1]
+        if resolved != ticker:
+            logger.info("Resolved Trading 212 ticker %s -> %s", ticker, resolved)
+        return resolved
 
     def _post_order(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Submit an order POST without automatic retries to prevent duplicates."""

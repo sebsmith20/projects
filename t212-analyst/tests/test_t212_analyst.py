@@ -450,5 +450,48 @@ def test_combined_morning_and_evening_buy_suggestions_in_alert() -> None:
     assert "#2: BUY 2.0 JPMorgan Chase & Co. (JPM) (LIMIT @ 240.0) [NEW] -> /approve 2 | /reject 2" in msg
 
 
+def test_resolve_ticker_prevents_404_on_lse_suffix(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "test.db")
+    _, proposal_ids = storage.save_briefing_and_proposals(
+        trigger_reason="Test LSE ticker",
+        summary_markdown="Summary",
+        raw_payload={},
+        ideas=[
+            {
+                "t212_ticker": "BA_L_EQ",
+                "yahoo_symbol": "BA.L",
+                "action": "BUY",
+                "quantity": 10.0,
+                "order_type": "MARKET",
+                "limit_price": None,
+                "reasoning": "Defense",
+            }
+        ],
+    )
+    pid = proposal_ids[0]
+
+    mock_session = MagicMock()
+    inst_resp = MagicMock(ok=True, status_code=200)
+    inst_resp.json.return_value = [
+        {"ticker": "BAl_EQ", "shortName": "BA.", "currencyCode": "GBX"},
+        {"ticker": "BA_US_EQ", "shortName": "BA", "currencyCode": "USD"},
+    ]
+    orders_resp = MagicMock(ok=True, status_code=200)
+    orders_resp.json.return_value = []
+    post_resp = MagicMock(ok=True, status_code=200, text='{"id": "ord_ba"}')
+    post_resp.json.return_value = {"id": "ord_ba"}
+
+    mock_session.get.side_effect = [inst_resp, orders_resp]
+    mock_session.post.return_value = post_resp
+
+    client = Trading212Client("k", "s", session=mock_session)
+    with patch("t212_client.time.sleep"):
+        ok = approve_and_execute(pid, storage, client, env="live", skip_confirm=True)
+    assert ok is True
+    sent_payload = mock_session.post.call_args.kwargs["json"]
+    assert sent_payload["ticker"] == "BAl_EQ"
+
+
+
 
 
