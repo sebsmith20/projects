@@ -117,6 +117,9 @@ class TelegramBot:
         if cmd in {"/rescan", "/scan"}:
             self.send_text("Rescanning Trading 212 cash pot, positions, and market watchlist...")
             try:
+                expired = self.storage.expire_pending_proposals()
+                if expired:
+                    logger.info("Expired %d prior PENDING proposal(s) before manual /rescan.", expired)
                 active_settings = self.settings or load_settings()
                 run_cycle(
                     settings=active_settings,
