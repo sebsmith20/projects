@@ -70,9 +70,16 @@ def format_notification_message(
                 otype = p["order_type"]
                 lprice = p.get("limit_price")
                 limit_str = f" @ {lprice}" if otype == "LIMIT" and lprice is not None else ""
+                est_cost = p.get("estimated_cost")
+                acct_ccy = str(p.get("account_currency") or "").strip()
+                cost_str = (
+                    f"~{float(est_cost):.2f} {acct_ccy}".strip() + ", "
+                    if est_cost is not None
+                    else ""
+                )
                 new_tag = " [NEW]" if p.get("id") in new_ids and len(combined) > len(new_ids) else ""
                 lines.append(
-                    f"  - #{pid}: BUY {qty} {display_name} ({otype}{limit_str}){new_tag} -> /approve {pid} | /reject {pid}"
+                    f"  - #{pid}: BUY {qty} {display_name} ({cost_str}{otype}{limit_str}){new_tag} -> /approve {pid} | /reject {pid}"
                 )
 
         if other_props:

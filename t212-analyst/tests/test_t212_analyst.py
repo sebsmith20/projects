@@ -425,6 +425,8 @@ def test_combined_morning_and_evening_buy_suggestions_in_alert() -> None:
         "t212_ticker": "LLY_US_EQ",
         "order_type": "MARKET",
         "limit_price": None,
+        "estimated_cost": 380.0,
+        "account_currency": "GBP",
     }
     evening_buy = {
         "id": 2,
@@ -435,6 +437,8 @@ def test_combined_morning_and_evening_buy_suggestions_in_alert() -> None:
         "t212_ticker": "JPM_US_EQ",
         "order_type": "LIMIT",
         "limit_price": 240.0,
+        "estimated_cost": 285.0,
+        "account_currency": "GBP",
     }
     msg = format_notification_message(
         trigger_reason="Scheduled briefing [slot 15:30]",
@@ -446,8 +450,8 @@ def test_combined_morning_and_evening_buy_suggestions_in_alert() -> None:
         name_map={"LLY": "Eli Lilly and Co. (LLY)", "JPM": "JPMorgan Chase & Co. (JPM)"},
     )
     assert "All Today's Pending BUY Suggestions" in msg
-    assert "#1: BUY 1.5 Eli Lilly and Co. (LLY) (MARKET) -> /approve 1 | /reject 1" in msg
-    assert "#2: BUY 2.0 JPMorgan Chase & Co. (JPM) (LIMIT @ 240.0) [NEW] -> /approve 2 | /reject 2" in msg
+    assert "#1: BUY 1.5 Eli Lilly and Co. (LLY) (~380.00 GBP, MARKET) -> /approve 1 | /reject 1" in msg
+    assert "#2: BUY 2.0 JPMorgan Chase & Co. (JPM) (~285.00 GBP, LIMIT @ 240.0) [NEW] -> /approve 2 | /reject 2" in msg
 
 
 def test_resolve_ticker_prevents_404_on_lse_suffix(tmp_path: Path) -> None:
