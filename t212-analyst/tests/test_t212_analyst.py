@@ -492,6 +492,49 @@ def test_resolve_ticker_prevents_404_on_lse_suffix(tmp_path: Path) -> None:
     assert sent_payload["ticker"] == "BAl_EQ"
 
 
+def test_telegram_bot_cash_and_rescan_commands(tmp_path: Path) -> None:
+    from telegram_bot import TelegramBot
+
+    settings = _make_settings(tmp_path, account_currency="GBP")
+    storage = Storage(settings.db_path)
+    client = MagicMock()
+    client.get_account_cash.return_value = {
+        "free": 750.50,
+        "invested": 1200.0,
+        "ppl": 45.25,
+        "total": 1995.75,
+    }
+    client.get_positions.return_value = [{"ticker": "AAPL_US_EQ", "quantity": 2}]
+
+    bot = TelegramBot(
+        bot_token="tok",
+        allowed_chat_id="12345",
+        storage=storage,
+        client=client,
+        env="live",
+        watchlist_path=settings.watchlist_path,
+        settings=settings,
+    )
+
+    cash_reply = bot._handle_command("/cash")
+    assert "Free Cash: 750.50 GBP" in cash_reply
+    assert "Open Positions: 1" in cash_reply
+
+    with patch.object(bot, "send_text") as mock_send, \
+         patch("telegram_bot.run_cycle") as mock_run_cycle:
+        rescan_reply = bot._handle_command("/rescan")
+
+    assert rescan_reply == "Rescan complete."
+    mock_send.assert_called_once()
+    mock_run_cycle.assert_called_once_with(
+        settings=settings,
+        client=client,
+        storage=storage,
+        force_analysis=True,
+    )
+
+
+
 
 
 

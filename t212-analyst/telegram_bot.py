@@ -15,8 +15,9 @@ from typing import Any
 
 import requests
 
-from config import configure_logging, load_settings
+from config import Settings, configure_logging, load_settings
 from executor import approve_and_execute
+from monitor import run_cycle
 from notifier import load_watchlist_name_map
 from storage import Storage
 from t212_client import Trading212Client
@@ -40,6 +41,7 @@ class TelegramBot:
         client: Trading212Client,
         env: str,
         watchlist_path: Path | None = None,
+        settings: Settings | None = None,
     ) -> None:
         if not bot_token or not allowed_chat_id:
             raise ValueError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set in .env.")
@@ -49,6 +51,7 @@ class TelegramBot:
         self.client = client
         self.env = env
         self.watchlist_path = watchlist_path
+        self.settings = settings
         self._offset: int | None = None
 
     def _display_name(self, prop: dict[str, Any], names: dict[str, str]) -> str:
@@ -82,9 +85,49 @@ class TelegramBot:
                 "/list - Show PENDING trade proposals\n"
                 "/approve <id> - Approve & submit a PENDING proposal\n"
                 "/reject <id> - Reject a PENDING proposal\n"
+                "/rescan - Rescan T212 cash pot, positions & market watchlist\n"
+                "/cash - Check latest T212 cash pot & open positions\n"
                 "/status - Show recent proposals summary\n"
                 "/help - Show this help message"
             )
+
+        if cmd == "/cash":
+            try:
+                cash = self.client.get_account_cash()
+                positions = self.client.get_positions()
+                self.storage.save_portfolio_snapshot(self.env, cash, positions)
+                active_settings = self.settings or load_settings()
+                ccy = active_settings.account_currency
+                free = float(cash.get("free", 0.0) or 0.0)
+                invested = float(cash.get("invested", 0.0) or 0.0)
+                ppl = float(cash.get("ppl", 0.0) or 0.0)
+                total = float(cash.get("total", 0.0) or 0.0)
+                return (
+                    f"T212 Account ({self.env.upper()}):\n"
+                    f"Free Cash: {free:.2f} {ccy}\n"
+                    f"Invested: {invested:.2f} {ccy}\n"
+                    f"Open P&L: {ppl:+.2f} {ccy}\n"
+                    f"Total: {total:.2f} {ccy}\n"
+                    f"Open Positions: {len(positions)}"
+                )
+            except Exception as exc:
+                logger.exception("Error refreshing T212 cash pot.")
+                return f"Failed to refresh T212 cash pot: {exc}"
+
+        if cmd in {"/rescan", "/scan"}:
+            self.send_text("Rescanning Trading 212 cash pot, positions, and market watchlist...")
+            try:
+                active_settings = self.settings or load_settings()
+                run_cycle(
+                    settings=active_settings,
+                    client=self.client,
+                    storage=self.storage,
+                    force_analysis=True,
+                )
+                return "Rescan complete."
+            except Exception as exc:
+                logger.exception("Error during Telegram /rescan.")
+                return f"Rescan failed: {exc}"
 
         names = load_watchlist_name_map(self.watchlist_path)
 
@@ -228,6 +271,7 @@ def main() -> int:
         client=client,
         env=settings.t212_env,
         watchlist_path=settings.watchlist_path,
+        settings=settings,
     )
     bot.run_forever()
     return 0
