@@ -59,7 +59,7 @@ def format_notification_message(
 
         if buy_props:
             lines.append("")
-            lines.append("All Today's Pending BUY Suggestions (tap or reply to approve):")
+            lines.append("Pending BUY Suggestions (tap to approve):")
             for p in buy_props:
                 pid = p.get("daily_num") or p["id"]
                 qty = p["quantity"]
@@ -69,22 +69,23 @@ def format_notification_message(
                 display_name = names.get(ys) or names.get(t212) or sym
                 otype = p["order_type"]
                 lprice = p.get("limit_price")
-                limit_str = f" @ {lprice}" if otype == "LIMIT" and lprice is not None else ""
+                order_str = f"{otype} @ {lprice}" if otype == "LIMIT" and lprice is not None else str(otype)
                 est_cost = p.get("estimated_cost")
                 acct_ccy = str(p.get("account_currency") or "").strip()
-                cost_str = (
-                    f"~{float(est_cost):.2f} {acct_ccy}".strip() + ", "
+                cost_part = (
+                    f"~{float(est_cost):.2f} {acct_ccy}".strip() + "  |  "
                     if est_cost is not None
                     else ""
                 )
-                new_tag = " [NEW]" if p.get("id") in new_ids and len(combined) > len(new_ids) else ""
-                lines.append(
-                    f"  - #{pid}: BUY {qty} {display_name} ({cost_str}{otype}{limit_str}){new_tag} -> /approve {pid} | /reject {pid}"
-                )
+                new_tag = "  [NEW]" if p.get("id") in new_ids and len(combined) > len(new_ids) else ""
+                lines.append("")
+                lines.append(f"#{pid}  {display_name}{new_tag}")
+                lines.append(f"    {cost_part}{qty} shares  |  {order_str}")
+                lines.append(f"    /approve {pid}   |   /reject {pid}")
 
         if other_props:
             lines.append("")
-            lines.append("Pending SELL Suggestions:")
+            lines.append("Pending SELL Suggestions (tap to approve):")
             for p in other_props:
                 pid = p.get("daily_num") or p["id"]
                 action = p["action"]
@@ -95,11 +96,12 @@ def format_notification_message(
                 display_name = names.get(ys) or names.get(t212) or sym
                 otype = p["order_type"]
                 lprice = p.get("limit_price")
-                limit_str = f" @ {lprice}" if otype == "LIMIT" and lprice is not None else ""
-                new_tag = " [NEW]" if p.get("id") in new_ids and len(combined) > len(new_ids) else ""
-                lines.append(
-                    f"  - #{pid}: {action} {qty} {display_name} ({otype}{limit_str}){new_tag} -> /approve {pid} | /reject {pid}"
-                )
+                order_str = f"{otype} @ {lprice}" if otype == "LIMIT" and lprice is not None else str(otype)
+                new_tag = "  [NEW]" if p.get("id") in new_ids and len(combined) > len(new_ids) else ""
+                lines.append("")
+                lines.append(f"#{pid}  {action} {display_name}{new_tag}")
+                lines.append(f"    {qty} shares  |  {order_str}")
+                lines.append(f"    /approve {pid}   |   /reject {pid}")
     elif proposal_ids:
         lines.append("")
         lines.append("Pending Trade Proposals (require explicit human approval):")

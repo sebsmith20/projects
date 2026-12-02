@@ -592,7 +592,7 @@ def _format_briefing_markdown(
     for r in risks:
         lines.append(f"- {r}")
 
-    lines.extend(["", "### Trade Ideas"])
+    lines.extend(["", "Trade Ideas"])
     ideas = data.get("trade_ideas") or []
     if not ideas:
         lines.append("- No actionable trades suggested.")
@@ -606,10 +606,10 @@ def _format_briefing_markdown(
             pot_ccy = str(sized_buys[0].get("account_currency") or "").strip()
             ccy_suffix = f" {pot_ccy}" if pot_ccy else ""
             lines.append(
-                f"*(Cash pot split: ~{total_buy_cost:.2f}{ccy_suffix} across {len(sized_buys)} BUY idea(s))*"
+                f"Pot split: ~{total_buy_cost:.2f}{ccy_suffix} across {len(sized_buys)} buy(s)"
             )
-        for idea in ideas:
-            action = idea.get("action", "HOLD")
+        for idx, idea in enumerate(ideas, start=1):
+            action = str(idea.get("action", "HOLD")).upper()
             t212 = idea.get("t212_ticker")
             ys = idea.get("yahoo_symbol")
             raw_id = t212 or ys or "UNKNOWN"
@@ -617,17 +617,27 @@ def _format_briefing_markdown(
             qty = idea.get("quantity", 0)
             otype = idea.get("order_type", "MARKET")
             lprice = idea.get("limit_price")
-            price_str = f" @ {lprice}" if otype == "LIMIT" and lprice else ""
+            order_str = f"{otype} @ {lprice}" if otype == "LIMIT" and lprice else str(otype)
             est_cost = idea.get("estimated_cost")
             alloc_pct = idea.get("allocation_pct")
             ccy = idea.get("account_currency", "")
-            size_str = ""
+            reason = str(idea.get("reasoning", "")).strip()
+
+            lines.append("")
+            lines.append(f"{idx}. {action} - {display_name}")
+            if action == "HOLD":
+                if reason:
+                    lines.append(f"   Why: {reason}")
+                continue
+
             if action == "BUY" and est_cost:
-                pct_part = f", {alloc_pct:.0f}% pot" if alloc_pct else ""
-                size_str = f", ~{est_cost:.2f} {ccy}{pct_part}".rstrip()
-            lines.append(
-                f"- **{action} {qty} {display_name}** ({otype}{price_str}{size_str}): {idea.get('reasoning', '')}"
-            )
+                pct_part = f" ({alloc_pct:.0f}% pot)" if alloc_pct else ""
+                lines.append(f"   Spend: ~{float(est_cost):.2f} {ccy}{pct_part}  |  Shares: {qty}")
+            else:
+                lines.append(f"   Shares: {qty}")
+            lines.append(f"   Order: {order_str}")
+            if reason:
+                lines.append(f"   Why: {reason}")
     return "\n".join(lines)
 
 

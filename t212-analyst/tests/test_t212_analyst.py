@@ -449,9 +449,13 @@ def test_combined_morning_and_evening_buy_suggestions_in_alert() -> None:
         all_pending_proposals=[morning_buy, evening_buy],
         name_map={"LLY": "Eli Lilly and Co. (LLY)", "JPM": "JPMorgan Chase & Co. (JPM)"},
     )
-    assert "All Today's Pending BUY Suggestions" in msg
-    assert "#1: BUY 1.5 Eli Lilly and Co. (LLY) (~380.00 GBP, MARKET) -> /approve 1 | /reject 1" in msg
-    assert "#2: BUY 2.0 JPMorgan Chase & Co. (JPM) (~285.00 GBP, LIMIT @ 240.0) [NEW] -> /approve 2 | /reject 2" in msg
+    assert "Pending BUY Suggestions" in msg
+    assert "#1  Eli Lilly and Co. (LLY)" in msg
+    assert "~380.00 GBP  |  1.5 shares  |  MARKET" in msg
+    assert "/approve 1   |   /reject 1" in msg
+    assert "#2  JPMorgan Chase & Co. (JPM)  [NEW]" in msg
+    assert "~285.00 GBP  |  2.0 shares  |  LIMIT @ 240.0" in msg
+    assert "/approve 2   |   /reject 2" in msg
 
 
 def test_resolve_ticker_prevents_404_on_lse_suffix(tmp_path: Path) -> None:
