@@ -402,3 +402,17 @@ class Storage:
                 (now, proposal_id),
             )
             return cur.rowcount == 1
+
+    def expire_pending_proposals(self) -> int:
+        """Expire all currently PENDING proposals (used on manual /rescan)."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE trade_proposals
+                SET status = 'EXPIRED', updated_at = ?
+                WHERE status = 'PENDING'
+                """,
+                (now,),
+            )
+            return cur.rowcount

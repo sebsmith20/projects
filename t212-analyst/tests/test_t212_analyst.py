@@ -524,11 +524,20 @@ def test_telegram_bot_cash_and_rescan_commands(tmp_path: Path) -> None:
     assert "Free Cash: 750.50 GBP" in cash_reply
     assert "Open Positions: 1" in cash_reply
 
+    # Seed an old PENDING proposal and confirm /rescan expires it for a clean slate
+    _, old_ids = storage.save_briefing_and_proposals(
+        trigger_reason="Morning",
+        summary_markdown="Old",
+        raw_payload={},
+        ideas=[{"t212_ticker": "LLY_US_EQ", "yahoo_symbol": "LLY", "action": "BUY", "quantity": 1.0, "order_type": "MARKET", "reasoning": "Old"}],
+    )
+
     with patch.object(bot, "send_text") as mock_send, \
          patch("telegram_bot.run_cycle") as mock_run_cycle:
         rescan_reply = bot._handle_command("/rescan")
 
     assert rescan_reply == "Rescan complete."
+    assert storage.get_proposal(old_ids[0])["status"] == "EXPIRED"
     mock_send.assert_called_once()
     mock_run_cycle.assert_called_once_with(
         settings=settings,
