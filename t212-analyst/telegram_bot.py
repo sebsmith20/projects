@@ -140,9 +140,16 @@ class TelegramBot:
                 num = p.get("daily_num") or p["id"]
                 limit_str = f" @ {p['limit_price']}" if p["limit_price"] is not None else ""
                 dname = self._display_name(p, names)
+                est_cost = p.get("estimated_cost")
+                acct_ccy = str(p.get("account_currency") or "").strip()
+                cost_str = (
+                    f"~{float(est_cost):.2f} {acct_ccy}".strip() + ", "
+                    if est_cost is not None
+                    else ""
+                )
                 lines.append(
                     f"\n#{num} | {p['action']} {p['quantity']} {dname} "
-                    f"({p['order_type']}{limit_str})\n"
+                    f"({cost_str}{p['order_type']}{limit_str})\n"
                     f"Reason: {p['reasoning']}\n"
                     f"-> /approve {num}  or  /reject {num}"
                 )

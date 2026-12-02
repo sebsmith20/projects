@@ -87,7 +87,9 @@ class Storage:
                     t212_order_id TEXT,
                     execution_response_json TEXT,
                     daily_num INTEGER,
-                    proposal_date TEXT
+                    proposal_date TEXT,
+                    estimated_cost REAL,
+                    account_currency TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_proposals_status
@@ -99,6 +101,8 @@ class Storage:
             for alter_sql in (
                 "ALTER TABLE trade_proposals ADD COLUMN daily_num INTEGER;",
                 "ALTER TABLE trade_proposals ADD COLUMN proposal_date TEXT;",
+                "ALTER TABLE trade_proposals ADD COLUMN estimated_cost REAL;",
+                "ALTER TABLE trade_proposals ADD COLUMN account_currency TEXT;",
             ):
                 try:
                     conn.execute(alter_sql)
@@ -256,13 +260,16 @@ class Storage:
                     if order_type == "MARKET":
                         limit_price = None
 
+                    est_cost = idea.get("estimated_cost")
+                    acct_ccy = idea.get("account_currency")
                     p_cur = conn.execute(
                         """
                         INSERT INTO trade_proposals (
                             briefing_id, created_at, updated_at, t212_ticker, yahoo_symbol,
                             action, quantity, order_type, limit_price, reasoning,
-                            status, idempotency_key, daily_num, proposal_date
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
+                            status, idempotency_key, daily_num, proposal_date,
+                            estimated_cost, account_currency
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
                         """,
                         (
                             briefing_id,
@@ -278,6 +285,8 @@ class Storage:
                             str(uuid.uuid4()),
                             next_daily_num,
                             today,
+                            float(est_cost) if est_cost is not None else None,
+                            str(acct_ccy) if acct_ccy else None,
                         ),
                     )
                     next_daily_num += 1
