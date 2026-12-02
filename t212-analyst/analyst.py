@@ -597,6 +597,17 @@ def _format_briefing_markdown(
     if not ideas:
         lines.append("- No actionable trades suggested.")
     else:
+        sized_buys = [
+            i for i in ideas
+            if str(i.get("action", "")).upper() == "BUY" and i.get("estimated_cost")
+        ]
+        if sized_buys:
+            total_buy_cost = sum(float(i["estimated_cost"]) for i in sized_buys)
+            pot_ccy = str(sized_buys[0].get("account_currency") or "").strip()
+            ccy_suffix = f" {pot_ccy}" if pot_ccy else ""
+            lines.append(
+                f"*(Cash pot split: ~{total_buy_cost:.2f}{ccy_suffix} across {len(sized_buys)} BUY idea(s))*"
+            )
         for idea in ideas:
             action = idea.get("action", "HOLD")
             t212 = idea.get("t212_ticker")
