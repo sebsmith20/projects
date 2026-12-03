@@ -206,9 +206,20 @@ class TelegramBot:
                     f"{updated['action']} {updated['quantity']} {updated['t212_ticker']}\n"
                     f"Trading 212 Order ID: {updated.get('t212_order_id')}"
                 )
+            err_raw = str(updated.get("execution_response_json") or "Check server logs.")
+            if "complex-instrument-trading-restricted" in err_raw:
+                dname = self._display_name(updated, names)
+                return (
+                    f"FAILED #{num} ({dname}):\n"
+                    "Trading 212 blocked this order because it is classified as a 'complex instrument' "
+                    "(e.g. physical gold ETC, GDR, or specialist thematic ETF).\n\n"
+                    "To enable trading it: open the Trading 212 mobile app, search for this ticker, "
+                    "tap Buy, and complete the one-time Appropriateness Assessment quiz — or /reject "
+                    "this proposal."
+                )
             return (
                 f"FAILED #{num} (status={updated['status']}):\n"
-                f"{updated.get('execution_response_json') or 'Check server logs.'}"
+                f"{err_raw}"
             )
 
         return "Unknown command. Send /help for available commands."

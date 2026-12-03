@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import re
 import threading
 import time
 from typing import Any
@@ -181,8 +183,62 @@ class Trading212Client:
             logger.info("Resolved Trading 212 ticker %s -> %s", ticker, resolved)
         return resolved
 
+    def get_instrument(self, ticker: str) -> dict[str, Any] | None:
+        """Return cached instrument metadata dict for an exact Trading 212 ticker."""
+        if not ticker:
+            return None
+        try:
+            instruments = self.get_instruments()
+        except Trading212Error:
+            return None
+        for inst in instruments:
+            if str(inst.get("ticker") or "") == ticker:
+                return inst
+        return None
+
+    @staticmethod
+    def _truncate_signed(value: float, decimals: int) -> float:
+        sign = -1.0 if value < 0 else 1.0
+        abs_val = abs(float(value))
+        if decimals <= 0:
+            return sign * float(math.floor(abs_val + 1e-9))
+        factor = 10 ** decimals
+        truncated = math.floor(abs_val * factor + 1e-9) / factor
+        return round(sign * truncated, decimals)
+
+    def normalize_quantity(self, ticker: str, signed_quantity: float) -> float:
+        """Normalize order quantity to the instrument's allowed decimal precision (max 4)."""
+        max_decimals = 4
+        min_qty = 0.0
+        inst = self.get_instrument(ticker)
+        if inst:
+            raw_min = inst.get("minTradeQuantity")
+            if raw_min is not None:
+                try:
+                    min_qty = float(raw_min)
+                    if min_qty >= 1.0:
+                        max_decimals = 0
+                    elif min_qty > 0:
+                        s = f"{min_qty:.8f}".rstrip("0")
+                        if "." in s:
+                            max_decimals = min(4, len(s.split(".", 1)[1]))
+                except (TypeError, ValueError):
+                    pass
+
+        qty = self._truncate_signed(signed_quantity, max_decimals)
+        if min_qty > 0 and abs(qty) < min_qty:
+            raise ValueError(
+                f"Order quantity {abs(signed_quantity)} for {ticker} is below Trading 212's "
+                f"minimum tradable quantity ({min_qty})."
+            )
+        if qty == 0:
+            raise ValueError(
+                f"Order quantity {signed_quantity} rounded to 0 at {max_decimals} decimal place(s) for {ticker}."
+            )
+        return qty
+
     def _post_order(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Submit an order POST without automatic retries to prevent duplicates."""
+        """Submit an order POST without automatic retries on network errors to prevent duplicates."""
         url = f"{self.base_url}{path}"
         self._limiter.wait("orders_place", self.RATE_LIMITS_SEC["orders_place"])
         try:
@@ -199,16 +255,52 @@ class Trading212Client:
             )
         return dict(resp.json()) if resp.text else {}
 
+    def _submit_with_precision_fallback(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Submit order; if 400 quantity-precision-mismatch is returned, truncate to allowed decimals."""
+        orig_qty = float(payload["quantity"])
+        try:
+            return self._post_order(path, payload)
+        except Trading212Error as exc:
+            err_str = str(exc)
+            if "quantity-precision-mismatch" not in err_str:
+                raise
+
+            # Safe to retry ONLY because HTTP 400 explicitly confirms the order was rejected pre-execution
+            m = re.search(r"invalid quantity precision\s+(\d+)", err_str)
+            allowed_dec = int(m.group(1)) if m else 2
+            candidates = [allowed_dec] + [d for d in (2, 1, 0) if d < allowed_dec]
+            last_exc: Exception = exc
+            for dec in dict.fromkeys(candidates):
+                adj_qty = self._truncate_signed(orig_qty, dec)
+                if adj_qty == 0 or adj_qty == payload["quantity"]:
+                    continue
+                payload = dict(payload, quantity=adj_qty)
+                logger.info(
+                    "Adjusting %s quantity precision to %d decimal(s): %s -> %s",
+                    payload.get("ticker"),
+                    dec,
+                    orig_qty,
+                    adj_qty,
+                )
+                try:
+                    return self._post_order(path, payload)
+                except Trading212Error as retry_exc:
+                    last_exc = retry_exc
+                    if "quantity-precision-mismatch" not in str(retry_exc):
+                        raise
+            raise last_exc
+
     def place_market_order(self, ticker: str, signed_quantity: float) -> dict[str, Any]:
         """Place a market order. Negative quantity = SELL, positive = BUY."""
         if signed_quantity == 0:
             raise ValueError("Order quantity cannot be zero.")
+        qty = self.normalize_quantity(ticker, signed_quantity)
         payload = {
             "ticker": ticker,
-            "quantity": round(float(signed_quantity), 6),
+            "quantity": qty,
         }
         logger.info("Submitting MARKET order: %s", payload)
-        return self._post_order("/equity/orders/market", payload)
+        return self._submit_with_precision_fallback("/equity/orders/market", payload)
 
     def place_limit_order(
         self,
@@ -222,11 +314,12 @@ class Trading212Client:
             raise ValueError("Order quantity cannot be zero.")
         if limit_price <= 0:
             raise ValueError("Limit price must be positive.")
+        qty = self.normalize_quantity(ticker, signed_quantity)
         payload = {
             "ticker": ticker,
-            "quantity": round(float(signed_quantity), 6),
-            "limitPrice": round(float(limit_price), 4),
+            "quantity": qty,
+            "limitPrice": round(float(limit_price), 2),
             "timeValidity": time_validity,
         }
         logger.info("Submitting LIMIT order: %s", payload)
-        return self._post_order("/equity/orders/limit", payload)
+        return self._submit_with_precision_fallback("/equity/orders/limit", payload)

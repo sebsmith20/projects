@@ -551,6 +551,66 @@ def test_telegram_bot_cash_and_rescan_commands(tmp_path: Path) -> None:
     )
 
 
+def test_quantity_precision_mismatch_auto_truncates_and_succeeds() -> None:
+    mock_session = MagicMock()
+    inst_resp = MagicMock(ok=True, status_code=200)
+    inst_resp.json.return_value = [{"ticker": "LLY_US_EQ", "minTradeQuantity": 0.0001}]
+    mock_session.get.return_value = inst_resp
+
+    reject_resp = MagicMock(
+        ok=False,
+        status_code=400,
+        text='{"type":"/api-errors/quantity-precision-mismatch","status":400,"detail":"invalid quantity precision 3"}',
+    )
+    ok_resp = MagicMock(ok=True, status_code=200, text='{"id": "ord_ok"}')
+    ok_resp.json.return_value = {"id": "ord_ok"}
+    mock_session.post.side_effect = [reject_resp, ok_resp]
+
+    client = Trading212Client("k", "s", session=mock_session)
+    with patch("t212_client.time.sleep"):
+        res = client.place_limit_order("LLY_US_EQ", 1.2345, limit_price=800.123)
+
+    assert res == {"id": "ord_ok"}
+    assert mock_session.post.call_count == 2
+    first_payload = mock_session.post.call_args_list[0].kwargs["json"]
+    second_payload = mock_session.post.call_args_list[1].kwargs["json"]
+    assert first_payload["quantity"] == 1.2345
+    assert first_payload["limitPrice"] == 800.12
+    assert second_payload["quantity"] == 1.234
+
+
+def test_complex_instrument_error_returns_friendly_telegram_guide(tmp_path: Path) -> None:
+    from telegram_bot import TelegramBot
+
+    settings = _make_settings(tmp_path)
+    storage = Storage(settings.db_path)
+    _, pids = storage.save_briefing_and_proposals(
+        trigger_reason="Gold",
+        summary_markdown="Summary",
+        raw_payload={},
+        ideas=[{"t212_ticker": "SGLNl_EQ", "yahoo_symbol": "SGLN.L", "action": "BUY", "quantity": 5.0, "order_type": "LIMIT", "limit_price": 4200.0, "reasoning": "Gold hedge"}],
+    )
+
+    mock_session = MagicMock()
+    get_resp = MagicMock(ok=True, status_code=200)
+    get_resp.json.return_value = []
+    mock_session.get.return_value = get_resp
+    mock_session.post.return_value = MagicMock(
+        ok=False,
+        status_code=400,
+        text='{"type":"/api-errors/complex-instrument-trading-restricted-a-v-u-s-u-k","status":400,"detail":"Trading with complex instruments is restricted"}',
+    )
+
+    client = Trading212Client("k", "s", session=mock_session)
+    bot = TelegramBot("tok", "123", storage, client, env="live", watchlist_path=settings.watchlist_path, settings=settings)
+    with patch("t212_client.time.sleep"):
+        reply = bot._handle_command("/approve 1")
+
+    assert "Appropriateness Assessment" in reply
+    assert storage.get_proposal(pids[0])["status"] == "FAILED"
+
+
+
 
 
 
