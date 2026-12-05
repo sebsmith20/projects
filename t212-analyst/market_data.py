@@ -254,6 +254,8 @@ def _compute_technicals(closes: list[float], volumes: list[float]) -> dict[str, 
 _THREAD_LOCAL = threading.local()
 _HISTORY_CACHE_LOCK = threading.Lock()
 _HISTORY_5Y_CACHE: dict[tuple[str, str], tuple[list[float], list[float], str | None]] = {}
+_EARNINGS_CACHE_LOCK = threading.Lock()
+_EARNINGS_CACHE: dict[tuple[str, str], int | None] = {}
 
 
 def _get_http_session() -> requests.Session:
@@ -263,6 +265,46 @@ def _get_http_session() -> requests.Session:
         sess.headers.update({"User-Agent": "Mozilla/5.0 (compatible; t212-analyst/1.0)"})
         _THREAD_LOCAL.session = sess
     return sess
+
+
+def fetch_upcoming_earnings_days(yahoo_symbol: str, window_days: int = 14) -> int | None:
+    """Return days until next earnings if within `window_days` (cached once per UTC day)."""
+    if not yahoo_symbol or yahoo_symbol.startswith("^"):
+        return None
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    cache_key = (yahoo_symbol, today_utc)
+    with _EARNINGS_CACHE_LOCK:
+        if cache_key in _EARNINGS_CACHE:
+            return _EARNINGS_CACHE[cache_key]
+
+    days_away: int | None = None
+    try:
+        sess = _get_http_session()
+        resp = sess.get(
+            f"https://query1.finance.yahoo.com/v10/finance/quoteSummary/{yahoo_symbol}",
+            params={"modules": "calendarEvents"},
+            timeout=4,
+        )
+        if resp.ok:
+            res = (resp.json().get("quoteSummary", {}).get("result") or [None])[0] or {}
+            edates = ((res.get("calendarEvents") or {}).get("earnings") or {}).get("earningsDate") or []
+            now_ts = datetime.now(timezone.utc).timestamp()
+            for item in edates:
+                raw_ts = item.get("raw")
+                if raw_ts is not None:
+                    diff_days = int((float(raw_ts) - now_ts) // 86400)
+                    if 0 <= diff_days <= window_days:
+                        days_away = diff_days
+                        break
+    except Exception as exc:
+        logger.debug("Earnings date lookup skipped for %s: %s", yahoo_symbol, exc)
+
+    with _EARNINGS_CACHE_LOCK:
+        stale = [k for k in _EARNINGS_CACHE if k[1] != today_utc]
+        for k in stale:
+            _EARNINGS_CACHE.pop(k, None)
+        _EARNINGS_CACHE[cache_key] = days_away
+    return days_away
 
 
 def _fetch_chart_raw(

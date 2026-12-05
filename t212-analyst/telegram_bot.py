@@ -224,8 +224,43 @@ class TelegramBot:
 
         return "Unknown command. Send /help for available commands."
 
+    def _answer_callback_query(self, callback_id: str, text: str = "") -> None:
+        try:
+            requests.post(
+                f"{self.base_url}/answerCallbackQuery",
+                json={"callback_query_id": callback_id, "text": text[:180]},
+                timeout=10,
+            )
+        except Exception as exc:
+            logger.debug("answerCallbackQuery failed: %s", exc)
+
+    def _handle_callback_query(self, cq: dict[str, Any]) -> None:
+        cq_id = str(cq.get("id") or "")
+        msg = cq.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or (cq.get("from") or {}).get("id") or "").strip()
+        if chat_id != self.allowed_chat_id:
+            logger.warning("Ignored unauthorized Telegram callback_query from chat_id=%s", chat_id)
+            return
+
+        data = str(cq.get("data") or "").strip()
+        if ":" not in data:
+            self._answer_callback_query(cq_id)
+            return
+        action, raw_id = data.split(":", 1)
+        if action not in {"approve", "reject"} or not raw_id.isdigit():
+            self._answer_callback_query(cq_id)
+            return
+
+        logger.info("Authorized Telegram inline button: %s %s", action, raw_id)
+        self._answer_callback_query(cq_id, f"Processing {action} #{raw_id}...")
+        reply = self._handle_command(f"/{action} {raw_id}")
+        self.send_text(reply)
+
     def poll_once(self, timeout: int = 30) -> None:
-        params: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message"]}
+        params: dict[str, Any] = {
+            "timeout": timeout,
+            "allowed_updates": ["message", "callback_query"],
+        }
         if self._offset is not None:
             params["offset"] = self._offset
 
@@ -242,6 +277,10 @@ class TelegramBot:
         data = resp.json()
         for update in data.get("result", []):
             self._offset = int(update["update_id"]) + 1
+            if update.get("callback_query"):
+                self._handle_callback_query(update["callback_query"])
+                continue
+
             msg = update.get("message") or {}
             chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
             text = str(msg.get("text", "")).strip()

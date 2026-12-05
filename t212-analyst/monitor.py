@@ -14,7 +14,7 @@ try:
 except ImportError:
     from backports.zoneinfo import ZoneInfo  # type: ignore[no-redef]
 
-from analyst import evaluate_trigger, generate_briefing
+from analyst import build_weekly_scorecard, evaluate_trigger, generate_briefing
 from config import Settings, configure_logging, load_settings
 from market_data import collect_market_universe, fetch_macro_context, load_watchlist
 from notifier import send_notifications
@@ -84,6 +84,7 @@ def run_cycle(
             settings,
             todays_triggers=todays_triggers,
             recent_briefings=todays_events,
+            positions=positions,
         )
     )
 
@@ -103,6 +104,19 @@ def run_cycle(
         macro_context=macro_context,
         todays_proposals=todays_proposals,
     )
+
+    local_now = datetime.now(ZoneInfo(settings.market_timezone))
+    if local_now.weekday() == 4 and (
+        "[slot 15:30]" in trigger_reason or "Daily summary" in trigger_reason
+    ):
+        executed_7d = storage.get_recent_executed_proposals(days=7)
+        summary_md += "\n" + build_weekly_scorecard(
+            positions=positions,
+            executed_proposals=executed_7d,
+            market_snapshots=market_snapshots,
+            account_currency=settings.account_currency,
+        )
+
     briefing_id, proposal_ids = storage.save_briefing_and_proposals(
         trigger_reason=trigger_reason,
         summary_markdown=summary_md,
