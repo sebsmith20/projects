@@ -610,6 +610,38 @@ def test_complex_instrument_error_returns_friendly_telegram_guide(tmp_path: Path
     assert storage.get_proposal(pids[0])["status"] == "FAILED"
 
 
+def test_ema_100_200_buy_opp_and_vslrt_indicators(tmp_path: Path) -> None:
+    from market_data import _compute_technicals, _compute_vslrt
+
+    # Uptrend of 220 bars that dips sharply below its 100/200d MA & regression trend at the end
+    closes = [100.0 + (0.5 * i) for i in range(215)] + [205.0, 205.0, 205.0, 205.0, 140.0]
+    vols = [1_000_000.0] * 219 + [2_500_000.0]
+    tech = _compute_technicals(closes, vols)
+
+    assert tech["ema_20"] is not None
+    assert tech["ema_100"] is not None
+    assert tech["ema_200"] is not None
+    assert tech["sma_100"] is not None
+    assert tech["sma_200"] is not None
+    assert tech["ma_buy_opp"] is True
+    assert tech["vslrt_state"] == "oversold"
+    assert tech["vslrt_z"] is not None and tech["vslrt_z"] <= -1.8
+
+    # Sharp spike above regression trend -> overbought
+    spike_closes = [100.0 + i * 0.2 for i in range(19)] + [125.0]
+    _, z_ob, state_ob = _compute_vslrt(spike_closes, [1_000_000.0] * 20, period=20)
+    assert state_ob == "overbought"
+    assert z_ob is not None and z_ob >= 1.8
+
+    # evaluate_trigger fires on VSLRT oversold
+    settings = _make_settings(tmp_path)
+    morning = datetime(2026, 12, 5, 10, 30, tzinfo=ZoneInfo("America/New_York"))
+    snaps = [{"yahoo_symbol": "NVDA", "change_pct": -0.8, "move_threshold_pct": 2.0, "catalysts": [], "technicals": tech}]
+    reason = evaluate_trigger(snaps, last_briefing_date="2026-12-04", settings=settings, now=morning)
+    assert reason is not None and "VSLRT" in reason and "oversold" in reason
+
+
+
 
 
 

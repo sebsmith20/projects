@@ -79,6 +79,10 @@ def evaluate_trigger(
             if rsi is not None and (rsi <= 30 or rsi >= 70):
                 state = "oversold" if rsi <= 30 else "overbought"
                 reasons.append(f"{sym} RSI-14={rsi:.1f} ({state})")
+            vslrt_state = tech.get("vslrt_state")
+            vslrt_z = tech.get("vslrt_z")
+            if vslrt_state in {"oversold", "overbought"} and vslrt_z is not None:
+                reasons.append(f"{sym} VSLRT z={float(vslrt_z):+.1f} ({vslrt_state})")
             vol_ratio = tech.get("volume_ratio_20d")
             if vol_ratio is not None and vol_ratio >= 2.0:
                 reasons.append(f"{sym} volume spike ({vol_ratio:.1f}x 20d avg)")
@@ -348,20 +352,26 @@ def _select_sector_diversified_focus(
         ret1y = float(tech.get("return_1y_pct") or 0.0)
         ret5y = float(tech.get("return_5y_pct") or 0.0)
 
-        # Detect buying opportunity on a strong 5-year compounder (pullback/dip)
+        # Detect buying opportunity on a strong 5-year compounder or 100/200d MA / VSLRT oversold
         rsi = tech.get("rsi_14")
         pct_52w = tech.get("pct_from_52w_high")
         px = m.get("price")
         sma50 = tech.get("sma_50")
+        ma_buy_opp = bool(tech.get("ma_buy_opp"))
+        vslrt_state = tech.get("vslrt_state")
         is_pullback = (
-            (rsi is not None and float(rsi) <= 48.0)
+            ma_buy_opp
+            or vslrt_state == "oversold"
+            or (rsi is not None and float(rsi) <= 48.0)
             or (pct_52w is not None and float(pct_52w) <= -8.0)
             or (px is not None and sma50 is not None and float(px) < float(sma50))
         )
-        compounder_dip_bonus = 50.0 if (ret5y >= 50.0 and is_pullback) else 0.0
+        compounder_dip_bonus = 50.0 if (ret5y >= 50.0 and is_pullback) else (25.0 if ma_buy_opp else 0.0)
+        vslrt_bonus = 15.0 if vslrt_state == "oversold" else 0.0
 
         perf_score = (
             compounder_dip_bonus
+            + vslrt_bonus
             + max(ret20d, 0.0) * 1.5
             + max(ret5d, 0.0) * 1.2
             + max(ret1y, 0.0) * 0.25
@@ -438,6 +448,9 @@ def _build_llm_prompt(
             for n in (m.get("news") or [])
             if n.get("title") and n["title"] not in cat_set
         ][:1]
+        vslrt_str = None
+        if t.get("vslrt_z") is not None and t.get("vslrt_slope_pct") is not None:
+            vslrt_str = f"{t['vslrt_slope_pct']:+.1f}%/z={t['vslrt_z']:+.1f}({t.get('vslrt_state', '')})"
         entry: dict[str, Any] = {
             "sym": m["yahoo_symbol"],
             "t212": m.get("t212_ticker"),
@@ -451,7 +464,13 @@ def _build_llm_prompt(
             "rsi": t.get("rsi_14"),
             "sma20": t.get("sma_20"),
             "sma50": t.get("sma_50"),
+            "sma100": t.get("sma_100"),
             "sma200": t.get("sma_200"),
+            "ema20": t.get("ema_20"),
+            "ema100": t.get("ema_100"),
+            "ema200": t.get("ema_200"),
+            "maBuyOpp": True if t.get("ma_buy_opp") else None,
+            "vslrt": vslrt_str,
             "52wH%": t.get("pct_from_52w_high"),
             "volX": t.get("volume_ratio_20d"),
         }
@@ -472,6 +491,10 @@ def _build_llm_prompt(
             parts.append(f"5y:{t['return_5y_pct']}%")
         if t.get("rsi_14") is not None:
             parts.append(f"R:{t['rsi_14']}")
+        if t.get("vslrt_state") in {"oversold", "overbought"}:
+            parts.append(f"V:{t['vslrt_state'][:4]}")
+        if t.get("ma_buy_opp"):
+            parts.append("MAopp")
         other_watchlist[m["yahoo_symbol"]] = ",".join(parts)
 
     acct_ccy = settings.account_currency if settings else "GBP"
@@ -525,7 +548,7 @@ def _build_llm_prompt(
     return (
         "You are a disciplined portfolio risk analyst assisting a human trader on Trading 212.\n"
         "Synthesize the macro regime (VIX, 10Y yield, DXY, GBP/USD, Gold, Oil), "
-        "technical indicators (RSI-14, SMA-20/50/200 trend, 52w high distance, volume ratio), "
+        "technical indicators (RSI-14, SMA-20/50/100/200, EMA-20/100/200, VSLRT Volume-Supported Linear Regression Trend, 52w high distance, volume ratio), "
         "short-term vs 5-year return track record, news catalysts, and portfolio cash/P&L below.\n"
         "Return ONLY valid JSON with this exact schema:\n"
         "{\n"
@@ -547,9 +570,11 @@ def _build_llm_prompt(
         "}\n"
         "Rules:\n"
         "- Scan ALL focus_tickers, positions, and other_watchlist across MULTIPLE sectors (Tech/Semis, Healthcare, Financials, Energy/Nuclear, Defense, Consumer Staples, Broad ETFs/Gold) — do NOT over-concentrate BUY ideas in a single sector.\n"
-        "- Prioritize the best-performing stocks in each sector when diversifying: compare short-term percentage return (`ret5d%`/`ret20d%`) against 5-year performance (`ret5y%`/`ret1y%`). Favor a short-term momentum leader when it offers a stronger near-term percentage return setup, BUT if a proven 5-year strong performer (`ret5y%`) is at an attractive buying opportunity (e.g., pullback toward SMA-20/50, RSI-14 <= 48, or meaningful discount from 52w high), buy that 5-year compounder instead.\n"
+        "- Prioritize the best-performing stocks in each sector when diversifying: compare short-term percentage return (`5d%`/`20d%`) against 5-year performance (`5y%`/`1y%`). Favor a short-term momentum leader when it offers a stronger near-term percentage return setup, BUT if a proven 5-year strong performer (`5y%`) is at an attractive buying opportunity (e.g., touching or below its 100/200-day moving average, RSI-14 <= 48, or meaningful discount from 52w high), buy that 5-year compounder instead.\n"
+        "- 100/200-Day Moving Average Buying Opportunity: if a stock is touching or below its 100-day or 200-day SMA/EMA (`maBuyOpp: true`, or `px <= ema100`/`ema200`/`sma100`/`sma200`), call this out as a buying opportunity.\n"
+        "- VSLRT (`vslrt` = Volume-Supported Linear Regression Trend slope & z-score): if VSLRT is in `oversold` territory (z <= -1.8), favor BUY or LIMIT buy; if VSLRT is in `overbought` territory (z >= +1.8), avoid chasing MARKET buys (prefer HOLD, LIMIT pullback, or SELL/trim if held).\n"
         "- Coordinate with todays_prior_proposals (from earlier today, e.g. the 10:00 ET open run): do NOT duplicate already-PENDING or EXECUTED buys for the same ticker today.\n"
-        "- Wait for better opportunities: you are NOT required to spend cash every run. If a stock is extended/overbought (e.g. RSI-14 > 65 or far above SMA-20/50) or macro risk is elevated, advise holding cash (HOLD) or propose a LIMIT buy at a pullback support level (e.g. near SMA-20 or SMA-50) instead of a MARKET buy.\n"
+        "- Wait for better opportunities: you are NOT required to spend cash every run. If a stock is extended/overbought (e.g. RSI-14 > 65 or VSLRT overbought) or macro risk is elevated, advise holding cash (HOLD) or propose a LIMIT buy at a pullback support level (e.g. near EMA-20/100/200 or SMA-20/50) instead of a MARKET buy.\n"
         "- Pick every trade_idea warranted by factoring in risk (VIX, 10Y yield, volatility, cash/position sizing), news catalysts, and technical indicators. Do NOT artificially limit the number of trade ideas.\n"
         f"- For BUY ideas, Trading 212 supports fractional shares: set `allocation_pct` (between 5 and {max_single_pct:.0f}% of `available_after_pending` cash) based on conviction and risk, splitting the cash pot across your BUY ideas so the total `allocation_pct` across all BUY ideas is <= 100%. Exact fractional `quantity` will be calculated dynamically from `allocation_pct` and `available_after_pending`.\n"
         "- For SELL ideas, set `allocation_pct` to 0 and set `quantity` up to currently held shares.\n"
