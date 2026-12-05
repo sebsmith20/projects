@@ -103,6 +103,68 @@ def _compute_sma(values: list[float], period: int) -> float | None:
     return sum(values[-period:]) / period
 
 
+def _compute_ema(values: list[float], period: int) -> float | None:
+    if len(values) < period:
+        return None
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period
+    for v in values[period:]:
+        ema = (v * k) + (ema * (1.0 - k))
+    return ema
+
+
+def _compute_vslrt(
+    closes: list[float],
+    volumes: list[float],
+    period: int = 20,
+) -> tuple[float | None, float | None, str | None]:
+    """Volume-Supported Linear Regression Trend (slope %, residual z-score, state)."""
+    if len(closes) < period:
+        return None, None, None
+
+    y = closes[-period:]
+    if len(volumes) >= period:
+        vols = volumes[-period:]
+        avg_v = sum(vols) / period
+        weights = [max(0.25, v / avg_v) if avg_v > 0 and v > 0 else 1.0 for v in vols]
+    else:
+        weights = [1.0] * period
+
+    w_sum = sum(weights)
+    if w_sum <= 0:
+        return None, None, None
+
+    x = list(range(period))
+    x_mean = sum(w * xi for w, xi in zip(weights, x)) / w_sum
+    y_mean = sum(w * yi for w, yi in zip(weights, y)) / w_sum
+
+    denom = sum(w * ((xi - x_mean) ** 2) for w, xi in zip(weights, x))
+    if denom <= 0:
+        return None, None, None
+
+    slope = sum(w * (xi - x_mean) * (yi - y_mean) for w, xi, yi in zip(weights, x, y)) / denom
+    intercept = y_mean - slope * x_mean
+
+    fitted_end = intercept + slope * (period - 1)
+    slope_pct = ((slope * period) / fitted_end) * 100.0 if fitted_end > 0 else 0.0
+
+    residuals = [yi - (intercept + slope * xi) for xi, yi in zip(x, y)]
+    var = sum(w * (r ** 2) for w, r in zip(weights, residuals)) / w_sum
+    std = math.sqrt(var)
+    z_score = (y[-1] - fitted_end) / std if std > 1e-9 else 0.0
+
+    if z_score >= 1.8:
+        state = "overbought"
+    elif z_score <= -1.8:
+        state = "oversold"
+    elif slope_pct >= 0:
+        state = "bullish"
+    else:
+        state = "bearish"
+
+    return round(slope_pct, 2), round(z_score, 2), state
+
+
 def _compute_rsi(closes: list[float], period: int = 14) -> float | None:
     if len(closes) < period + 1:
         return None
@@ -128,8 +190,16 @@ def _compute_technicals(closes: list[float], volumes: list[float]) -> dict[str, 
     price = closes[-1]
     sma20 = _compute_sma(closes, 20)
     sma50 = _compute_sma(closes, 50)
+    sma100 = _compute_sma(closes, 100)
     sma200 = _compute_sma(closes, 200)
+    ema20 = _compute_ema(closes, 20)
+    ema100 = _compute_ema(closes, 100)
+    ema200 = _compute_ema(closes, 200)
     rsi14 = _compute_rsi(closes, 14)
+    vslrt_slope, vslrt_z, vslrt_state = _compute_vslrt(closes, volumes, period=20)
+
+    long_mas = [m for m in (sma100, sma200, ema100, ema200) if m is not None and m > 0]
+    ma_buy_opp = any(price <= m * 1.005 for m in long_mas)
 
     high_52w = max(closes[-252:])
     low_52w = min(closes[-252:])
@@ -160,7 +230,15 @@ def _compute_technicals(closes: list[float], volumes: list[float]) -> dict[str, 
         "rsi_14": round(rsi14, 1) if rsi14 is not None else None,
         "sma_20": round(sma20, 2) if sma20 is not None else None,
         "sma_50": round(sma50, 2) if sma50 is not None else None,
+        "sma_100": round(sma100, 2) if sma100 is not None else None,
         "sma_200": round(sma200, 2) if sma200 is not None else None,
+        "ema_20": round(ema20, 2) if ema20 is not None else None,
+        "ema_100": round(ema100, 2) if ema100 is not None else None,
+        "ema_200": round(ema200, 2) if ema200 is not None else None,
+        "ma_buy_opp": ma_buy_opp,
+        "vslrt_slope_pct": vslrt_slope,
+        "vslrt_z": vslrt_z,
+        "vslrt_state": vslrt_state,
         "high_52w": round(high_52w, 2),
         "low_52w": round(low_52w, 2),
         "pct_from_52w_high": round(pct_from_52w_high, 2) if pct_from_52w_high is not None else None,
