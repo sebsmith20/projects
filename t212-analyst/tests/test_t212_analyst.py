@@ -641,6 +641,185 @@ def test_ema_100_200_buy_opp_and_vslrt_indicators(tmp_path: Path) -> None:
     assert reason is not None and "VSLRT" in reason and "oversold" in reason
 
 
+def test_profit_taking_trigger_only_no_drawdown_sell(tmp_path: Path) -> None:
+    from analyst import evaluate_trigger
+
+    settings = _make_settings(tmp_path)
+    morning = datetime(2026, 12, 7, 10, 30, tzinfo=ZoneInfo("America/New_York"))
+    snaps = [{"yahoo_symbol": "AAPL", "change_pct": 0.5, "move_threshold_pct": 3.0, "catalysts": []}]
+
+    # Drawdown (-30%) must NOT trigger a sell
+    losing_positions = [
+        {"ticker": "AAPL_US_EQ", "quantity": 2.0, "averagePrice": 200.0, "currentPrice": 140.0, "ppl": -120.0}
+    ]
+    reason_loss = evaluate_trigger(
+        snaps, last_briefing_date="2026-12-07", settings=settings, now=morning, positions=losing_positions
+    )
+    assert reason_loss is None
+
+    # Profit (+25% >= 20%) MUST trigger profit-taking
+    winning_positions = [
+        {"ticker": "AAPL_US_EQ", "quantity": 2.0, "averagePrice": 100.0, "currentPrice": 125.0, "ppl": 50.0}
+    ]
+    reason_gain = evaluate_trigger(
+        snaps, last_briefing_date="2026-12-07", settings=settings, now=morning, positions=winning_positions
+    )
+    assert reason_gain is not None and "profit target" in reason_gain and "AAPL_US_EQ" in reason_gain
+
+
+def test_concentration_guardrail_caps_buy(tmp_path: Path) -> None:
+    from analyst import _apply_dynamic_buy_sizing
+
+    settings = _make_settings(tmp_path, account_currency="GBP", cash_buffer_pct=0.0, max_single_buy_pct=50.0, min_trade_amount=5.0)
+    # Total portfolio = 500 free + 500 invested = 1000. 20% max weight = 200.
+    # AAPL already has 180 value (18% weight), so max additional BUY is 20 -> quantity capped at 0.2.
+    cash_data = {"free": 500.0, "invested": 500.0, "total": 1000.0, "currency": "GBP"}
+    positions = [
+        {"ticker": "AAPL_US_EQ", "quantity": 1.8, "averagePrice": 90.0, "currentPrice": 100.0, "ppl": 18.0}
+    ]
+    snaps = [{"yahoo_symbol": "AAPL", "t212_ticker": "AAPL_US_EQ", "price": 100.0, "currency": "GBP", "change_pct": -1.0, "technicals": {}}]
+    raw = {
+        "trade_ideas": [
+            {
+                "action": "BUY",
+                "t212_ticker": "AAPL_US_EQ",
+                "yahoo_symbol": "AAPL",
+                "order_type": "LIMIT",
+                "quantity": 1.5,
+                "limit_price": 100.0,
+                "reasoning": "Dip buy",
+            }
+        ]
+    }
+    res = _apply_dynamic_buy_sizing(raw, cash_data, snaps, settings, positions=positions)
+    prop = res["trade_ideas"][0]
+    # Headroom is 200 - 180 = 20, so quantity is capped at 0.2 (value 20.0)
+    assert prop["quantity"] == pytest.approx(0.2, rel=1e-4)
+
+
+def test_earnings_warning_in_llm_prompt(tmp_path: Path) -> None:
+    from analyst import _build_llm_prompt
+
+    settings = _make_settings(tmp_path)
+    snaps = [
+        {
+            "yahoo_symbol": "NVDA",
+            "t212_ticker": "NVDA_US_EQ",
+            "price": 140.0,
+            "change_pct": 1.2,
+            "move_threshold_pct": 2.0,
+            "catalysts": [],
+            "earnings_days": 3,
+        }
+    ]
+    prompt = _build_llm_prompt(
+        positions=[],
+        cash_data={"free": 500.0, "invested": 0.0, "total": 500.0},
+        market_snapshots=snaps,
+        macro_context={},
+        trigger_reason="Test",
+        settings=settings,
+    )
+    assert '"earnIn":"3d"' in prompt
+
+
+def test_weekly_friday_scorecard_and_recent_executed(tmp_path: Path) -> None:
+    from analyst import build_weekly_scorecard
+    from storage import Storage
+
+    storage = Storage(tmp_path / "test.db")
+    _, prop_ids = storage.save_briefing_and_proposals(
+        trigger_reason="Daily summary",
+        summary_markdown="Test",
+        raw_payload={"trade_ideas": []},
+        ideas=[
+            {
+                "action": "BUY",
+                "t212_ticker": "MSFT_US_EQ",
+                "yahoo_symbol": "MSFT",
+                "order_type": "LIMIT",
+                "quantity": 0.5,
+                "limit_price": 400.0,
+                "reasoning": "Hold",
+            }
+        ],
+    )
+    storage.mark_proposal_result(prop_ids[0], "EXECUTED", t212_order_id="ord-1")
+    recent = storage.get_recent_executed_proposals(days=7)
+    assert len(recent) == 1
+    assert recent[0]["t212_ticker"] == "MSFT_US_EQ"
+
+    positions = [
+        {"ticker": "AAPL_US_EQ", "quantity": 1.0, "averagePrice": 100.0, "currentPrice": 120.0, "ppl": 20.0}
+    ]
+    scorecard = build_weekly_scorecard(positions, recent, [], account_currency="GBP")
+    assert "Weekly Friday Scorecard" in scorecard
+    assert "AAPL_US_EQ" in scorecard
+    assert "BUY 0.5 MSFT" in scorecard
+
+
+def test_telegram_inline_keyboard_and_callback_query(tmp_path: Path) -> None:
+    from notifier import build_telegram_inline_keyboard
+    from storage import Storage
+    from telegram_bot import TelegramBot
+    from unittest.mock import MagicMock
+
+    proposals = [
+        {"id": 1, "action": "BUY", "t212_ticker": "AAPL_US_EQ", "quantity": 0.5, "limit_price": 150.0, "currency": "USD"},
+    ]
+    kb = build_telegram_inline_keyboard(proposals)
+    assert kb is not None
+    buttons = kb["inline_keyboard"][0]
+    assert buttons[0]["callback_data"] == "approve:1"
+    assert buttons[1]["callback_data"] == "reject:1"
+
+    storage = Storage(tmp_path / "cb.db")
+    _, prop_ids = storage.save_briefing_and_proposals(
+        trigger_reason="Test",
+        summary_markdown="Test",
+        raw_payload={"trade_ideas": []},
+        ideas=[
+            {
+                "action": "BUY",
+                "t212_ticker": "AAPL_US_EQ",
+                "yahoo_symbol": "AAPL",
+                "order_type": "LIMIT",
+                "quantity": 0.5,
+                "limit_price": 150.0,
+                "reasoning": "Test",
+            }
+        ],
+    )
+    pid = prop_ids[0]
+    settings = _make_settings(tmp_path, telegram_bot_token="tok", telegram_chat_id="12345")
+    t212 = MagicMock()
+    t212.place_limit_order.return_value = {"id": "order-99"}
+    bot = TelegramBot(
+        bot_token="tok",
+        allowed_chat_id="12345",
+        storage=storage,
+        client=t212,
+        env="demo",
+        settings=settings,
+    )
+    bot._answer_callback_query = MagicMock()
+    bot.send_reply = MagicMock()
+
+    # Unauthorized chat_id is ignored
+    bot._handle_callback_query(
+        {"id": "cq1", "from": {"id": 99999}, "message": {"chat": {"id": 99999}}, "data": f"approve:{pid}"}
+    )
+    t212.place_limit_order.assert_not_called()
+
+    # Authorized chat_id approves and places order
+    bot._handle_callback_query(
+        {"id": "cq2", "from": {"id": 12345}, "message": {"chat": {"id": 12345}}, "data": f"approve:{pid}"}
+    )
+    t212.place_limit_order.assert_called_once()
+    assert storage.get_proposal(pid)["status"] == "EXECUTED"
+
+
+
 
 
 

@@ -6,7 +6,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -206,6 +206,19 @@ class Storage:
                 ORDER BY id ASC
                 """,
                 (date_prefix, f"{date_prefix}%"),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_recent_executed_proposals(self, days: int = 7) -> list[dict[str, Any]]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM trade_proposals
+                WHERE status = 'EXECUTED' AND updated_at >= ?
+                ORDER BY id DESC
+                """,
+                (cutoff,),
             ).fetchall()
             return [dict(r) for r in rows]
 

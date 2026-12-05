@@ -54,6 +54,7 @@ def evaluate_trigger(
     now: datetime | None = None,
     todays_triggers: list[str] | None = None,
     recent_briefings: list[dict[str, str]] | None = None,
+    positions: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Return a trigger reason string if an LLM analysis should run, else None."""
     reasons: list[str] = []
@@ -86,6 +87,23 @@ def evaluate_trigger(
             vol_ratio = tech.get("volume_ratio_20d")
             if vol_ratio is not None and vol_ratio >= 2.0:
                 reasons.append(f"{sym} volume spike ({vol_ratio:.1f}x 20d avg)")
+
+        # Profit-taking trigger ONLY (never trigger sell on a drawdown)
+        if positions and settings.profit_take_pct > 0:
+            for pos in positions:
+                ticker = str(pos.get("ticker") or "")
+                if not ticker or _is_symbol_on_cooldown(
+                    ticker, recent_briefings, local_now, settings.event_trigger_cooldown_minutes
+                ):
+                    continue
+                avg_px = float(pos.get("averagePrice", 0) or 0)
+                cur_px = float(pos.get("currentPrice", 0) or 0)
+                if avg_px > 0 and cur_px > avg_px:
+                    gain_pct = ((cur_px - avg_px) / avg_px) * 100.0
+                    if gain_pct >= settings.profit_take_pct:
+                        reasons.append(
+                            f"{ticker} profit target +{gain_pct:.1f}% (>= +{settings.profit_take_pct:.0f}%)"
+                        )
 
     if local_now.weekday() < 5:
         if todays_triggers is not None and settings.scheduled_briefing_times:
@@ -231,6 +249,7 @@ def _apply_dynamic_buy_sizing(
     settings: Settings,
     macro_context: dict[str, Any] | None = None,
     todays_proposals: list[dict[str, Any]] | None = None,
+    positions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically size BUY trade ideas from available free cash and split across ideas."""
     ideas = raw.get("trade_ideas")
@@ -244,6 +263,26 @@ def _apply_dynamic_buy_sizing(
     snap_lookup = _build_snapshot_lookup(market_snapshots)
     gbpusd_rate = _extract_gbpusd_rate(macro_context)
     free_cash = float(cash_data.get("free", 0.0) or 0.0)
+    invested_cash = float(cash_data.get("invested", 0.0) or 0.0)
+    total_portfolio = float(cash_data.get("total") or (free_cash + invested_cash) or 0.0)
+    max_pos_value = (
+        total_portfolio * (settings.max_position_weight_pct / 100.0)
+        if positions is not None and settings.max_position_weight_pct > 0 and total_portfolio > 0
+        else None
+    )
+
+    held_value_by_ticker: dict[str, float] = {}
+    for pos in positions or []:
+        pticker = str(pos.get("ticker") or "")
+        if not pticker:
+            continue
+        pqty = float(pos.get("quantity", 0) or 0)
+        ppx = float(pos.get("currentPrice", 0) or 0)
+        psnap = snap_lookup.get(pticker)
+        pccy = _infer_quote_currency(psnap, pticker, psnap.get("yahoo_symbol") if psnap else None)
+        ppx_acct = _convert_to_account_currency(ppx, pccy, settings.account_currency, gbpusd_rate)
+        held_value_by_ticker[pticker] = held_value_by_ticker.get(pticker, 0.0) + (pqty * ppx_acct)
+
     pending_reserved = _estimate_pending_buy_reserved(
         todays_proposals, snap_lookup, settings.account_currency, gbpusd_rate
     )
@@ -283,13 +322,21 @@ def _apply_dynamic_buy_sizing(
 
     for idea, alloc_pct in zip(buy_ideas, allocs):
         target_cash = deployable_cash * (alloc_pct / 100.0)
+        t212 = idea.get("t212_ticker")
+        ys = idea.get("yahoo_symbol")
+        if max_pos_value is not None:
+            cur_val = held_value_by_ticker.get(str(t212 or ""), 0.0)
+            headroom = max(0.0, max_pos_value - cur_val)
+            if headroom < target_cash:
+                target_cash = headroom
+                if deployable_cash > 0:
+                    alloc_pct = (target_cash / deployable_cash) * 100.0
+
         if target_cash < settings.min_trade_amount:
             idea["quantity"] = 0.0
             idea["allocation_pct"] = 0.0
             continue
 
-        t212 = idea.get("t212_ticker")
-        ys = idea.get("yahoo_symbol")
         snap = snap_lookup.get(str(t212 or "")) or snap_lookup.get(str(ys or ""))
         otype = str(idea.get("order_type", "MARKET")).upper()
         lprice = idea.get("limit_price")
@@ -451,6 +498,15 @@ def _build_llm_prompt(
         vslrt_str = None
         if t.get("vslrt_z") is not None and t.get("vslrt_slope_pct") is not None:
             vslrt_str = f"{t['vslrt_slope_pct']:+.1f}%/z={t['vslrt_z']:+.1f}({t.get('vslrt_state', '')})"
+        earn_days = m.get("earnings_days")
+        if earn_days is None:
+            try:
+                from market_data import fetch_upcoming_earnings_days
+
+                earn_days = fetch_upcoming_earnings_days(m["yahoo_symbol"], window_days=7)
+            except Exception:
+                earn_days = None
+
         entry: dict[str, Any] = {
             "sym": m["yahoo_symbol"],
             "t212": m.get("t212_ticker"),
@@ -471,6 +527,7 @@ def _build_llm_prompt(
             "ema200": t.get("ema_200"),
             "maBuyOpp": True if t.get("ma_buy_opp") else None,
             "vslrt": vslrt_str,
+            "earnIn": f"{earn_days}d" if earn_days is not None else None,
             "52wH%": t.get("pct_from_52w_high"),
             "volX": t.get("volume_ratio_20d"),
         }
@@ -574,10 +631,11 @@ def _build_llm_prompt(
         "- 100/200-Day Moving Average Buying Opportunity: if a stock is touching or below its 100-day or 200-day SMA/EMA (`maBuyOpp: true`, or `px <= ema100`/`ema200`/`sma100`/`sma200`), call this out as a buying opportunity.\n"
         "- VSLRT (`vslrt` = Volume-Supported Linear Regression Trend slope & z-score): if VSLRT is in `oversold` territory (z <= -1.8), favor BUY or LIMIT buy; if VSLRT is in `overbought` territory (z >= +1.8), avoid chasing MARKET buys (prefer HOLD, LIMIT pullback, or SELL/trim if held).\n"
         "- Coordinate with todays_prior_proposals (from earlier today, e.g. the 10:00 ET open run): do NOT duplicate already-PENDING or EXECUTED buys for the same ticker today.\n"
+        "- Upcoming Earnings (`earnIn`): if a stock reports earnings within 7 days, flag it in `risk_flags` and avoid aggressive `MARKET` buys right before binary earnings volatility (prefer `HOLD` or a conservative `LIMIT`).\n"
         "- Wait for better opportunities: you are NOT required to spend cash every run. If a stock is extended/overbought (e.g. RSI-14 > 65 or VSLRT overbought) or macro risk is elevated, advise holding cash (HOLD) or propose a LIMIT buy at a pullback support level (e.g. near EMA-20/100/200 or SMA-20/50) instead of a MARKET buy.\n"
         "- Pick every trade_idea warranted by factoring in risk (VIX, 10Y yield, volatility, cash/position sizing), news catalysts, and technical indicators. Do NOT artificially limit the number of trade ideas.\n"
         f"- For BUY ideas, Trading 212 supports fractional shares: set `allocation_pct` (between 5 and {max_single_pct:.0f}% of `available_after_pending` cash) based on conviction and risk, splitting the cash pot across your BUY ideas so the total `allocation_pct` across all BUY ideas is <= 100%. Exact fractional `quantity` will be calculated dynamically from `allocation_pct` and `available_after_pending`.\n"
-        "- For SELL ideas, set `allocation_pct` to 0 and set `quantity` up to currently held shares.\n"
+        "- For SELL ideas, ONLY suggest SELL/trim when a held position is in profit (e.g. >= +20% gain or overbought on RSI/VSLRT); do NOT sell long-term holdings on temporary drawdowns. Set `allocation_pct` to 0 and `quantity` up to currently held shares.\n"
         "- For HOLD ideas, set `quantity` to 0 and `allocation_pct` to 0.\n"
         "- Return at most 5 items in key_news_catalysts and at most 5 items in risk_flags, dynamically ranked by importance.\n\n"
         f"DATA:\n{json.dumps(context, separators=(',', ':'))}"
@@ -801,6 +859,7 @@ def generate_briefing(
                     settings=settings,
                     macro_context=macro_context,
                     todays_proposals=todays_proposals,
+                    positions=positions,
                 )
                 return _format_briefing_markdown(raw, name_map), raw
 
@@ -830,3 +889,45 @@ def generate_briefing(
     ]
     raw["risk_flags"] = [f"LLM temporarily unavailable ({last_error[:120]}); fallback summary used."] + cleaned_flags
     return _format_briefing_markdown(raw, name_map), raw
+
+
+def build_weekly_scorecard(
+    positions: list[dict[str, Any]],
+    executed_proposals: list[dict[str, Any]],
+    market_snapshots: list[dict[str, Any]],
+    account_currency: str = "GBP",
+) -> str:
+    """Build a concise Friday scorecard summarizing open P&L and executed trades from the past 7 days."""
+    names = _build_name_map(market_snapshots)
+    snap_lookup = _build_snapshot_lookup(market_snapshots)
+    lines = ["", "Weekly Friday Scorecard (Last 7 Days)"]
+
+    total_ppl = sum(float(p.get("ppl", 0) or 0) for p in positions)
+    lines.append(f"- Open Positions: {len(positions)} | Total Open P&L: {total_ppl:+.2f} {account_currency}")
+
+    if positions:
+        ranked_pos = sorted(
+            positions,
+            key=lambda p: float(p.get("ppl", 0) or 0),
+            reverse=True,
+        )
+        top = ranked_pos[0]
+        top_t = str(top.get("ticker") or "")
+        top_name = names.get(top_t, top_t)
+        lines.append(f"- Top Open Winner: {top_name} ({float(top.get('ppl', 0) or 0):+.2f} {account_currency})")
+
+    if not executed_proposals:
+        lines.append("- Executed Trades (7d): None")
+    else:
+        lines.append(f"- Executed Trades (7d): {len(executed_proposals)}")
+        for p in executed_proposals[:5]:
+            ys = str(p.get("yahoo_symbol") or "")
+            t212 = str(p.get("t212_ticker") or "")
+            dname = names.get(ys) or names.get(t212) or ys or t212
+            snap = snap_lookup.get(t212) or snap_lookup.get(ys)
+            cur_px = snap.get("price") if snap else None
+            px_str = f" (now {cur_px})" if cur_px is not None else ""
+            lines.append(
+                f"  - {p.get('action')} {p.get('quantity')} {dname}{px_str}"
+            )
+    return "\n".join(lines)

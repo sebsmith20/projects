@@ -110,6 +110,26 @@ def format_notification_message(
     return "\n".join(lines)
 
 
+def build_telegram_inline_keyboard(
+    proposals: Sequence[dict[str, object]] | None,
+) -> dict[str, object] | None:
+    if not proposals:
+        return None
+    rows: list[list[dict[str, str]]] = []
+    for p in list(proposals)[:10]:
+        pid = p.get("daily_num") or p.get("id")
+        if pid is None:
+            continue
+        sym = str(p.get("yahoo_symbol") or p.get("t212_ticker") or "")
+        rows.append(
+            [
+                {"text": f"✅ Approve #{pid} ({sym})", "callback_data": f"approve:{pid}"},
+                {"text": f"❌ Reject #{pid}", "callback_data": f"reject:{pid}"},
+            ]
+        )
+    return {"inline_keyboard": rows} if rows else None
+
+
 def send_notifications(
     settings: Settings,
     trigger_reason: str,
@@ -146,18 +166,19 @@ def send_notifications(
         except Exception as exc:
             logger.warning("Failed to send Discord notification: %s", exc)
 
-    # 3. Optional Telegram bot webhook
+    # 3. Optional Telegram bot webhook (with one-tap inline Approve/Reject buttons)
     if settings.telegram_bot_token and settings.telegram_chat_id:
         try:
             url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
-            resp = requests.post(
-                url,
-                json={
-                    "chat_id": settings.telegram_chat_id,
-                    "text": message[:4000],
-                },
-                timeout=10,
-            )
+            payload: dict[str, object] = {
+                "chat_id": settings.telegram_chat_id,
+                "text": message[:4000],
+            }
+            keyboard_props = all_pending_proposals if all_pending_proposals is not None else proposals
+            reply_markup = build_telegram_inline_keyboard(keyboard_props)
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            resp = requests.post(url, json=payload, timeout=10)
             if not resp.ok:
                 logger.warning("Telegram API returned %s: %s", resp.status_code, resp.text[:200])
         except Exception as exc:
