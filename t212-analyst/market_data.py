@@ -256,6 +256,8 @@ _HISTORY_CACHE_LOCK = threading.Lock()
 _HISTORY_5Y_CACHE: dict[tuple[str, str], tuple[list[float], list[float], str | None]] = {}
 _EARNINGS_CACHE_LOCK = threading.Lock()
 _EARNINGS_CACHE: dict[tuple[str, str], int | None] = {}
+_FUNDAMENTALS_CACHE_LOCK = threading.Lock()
+_FUNDAMENTALS_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 def _get_http_session() -> requests.Session:
@@ -265,6 +267,146 @@ def _get_http_session() -> requests.Session:
         sess.headers.update({"User-Agent": "Mozilla/5.0 (compatible; t212-analyst/1.0)"})
         _THREAD_LOCAL.session = sess
     return sess
+
+
+def _extract_raw_float(obj: Any, key: str) -> float | None:
+    if not isinstance(obj, dict):
+        return None
+    val = obj.get(key)
+    if isinstance(val, dict):
+        val = val.get("raw")
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_fundamentals(yahoo_symbol: str) -> dict[str, Any]:
+    """Fetch key fundamental quality metrics (Fwd P/E, Rev Growth, Margin, D/E, Div Yield), cached once per UTC day."""
+    if not yahoo_symbol or yahoo_symbol.startswith("^") or "=" in yahoo_symbol:
+        return {}
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    cache_key = (yahoo_symbol, today_utc)
+    with _FUNDAMENTALS_CACHE_LOCK:
+        if cache_key in _FUNDAMENTALS_CACHE:
+            return dict(_FUNDAMENTALS_CACHE[cache_key])
+
+    fund: dict[str, Any] = {}
+    try:
+        sess = _get_http_session()
+        resp = sess.get(
+            f"https://query1.finance.yahoo.com/v10/finance/quoteSummary/{yahoo_symbol}",
+            params={"modules": "financialData,defaultKeyStatistics,summaryDetail"},
+            timeout=4,
+        )
+        if resp.ok:
+            res = (resp.json().get("quoteSummary", {}).get("result") or [None])[0] or {}
+            fin = res.get("financialData") or {}
+            stats = res.get("defaultKeyStatistics") or {}
+            detail = res.get("summaryDetail") or {}
+
+            fwd_pe = _extract_raw_float(stats, "forwardPE") or _extract_raw_float(detail, "forwardPE")
+            rev_g = _extract_raw_float(fin, "revenueGrowth")
+            margin = _extract_raw_float(fin, "profitMargins")
+            dte = _extract_raw_float(fin, "debtToEquity")
+            div_y = _extract_raw_float(detail, "dividendYield")
+
+            if fwd_pe is not None and 0 < fwd_pe < 500:
+                fund["forward_pe"] = round(fwd_pe, 1)
+            if rev_g is not None:
+                fund["rev_growth_pct"] = round(rev_g * 100.0, 1)
+            if margin is not None:
+                fund["profit_margin_pct"] = round(margin * 100.0, 1)
+            if dte is not None and dte >= 0:
+                fund["debt_to_equity"] = round(dte, 1)
+            if div_y is not None and 0 < div_y < 0.5:
+                fund["dividend_yield_pct"] = round(div_y * 100.0, 2)
+    except Exception as exc:
+        logger.debug("Fundamentals lookup skipped for %s: %s", yahoo_symbol, exc)
+
+    with _FUNDAMENTALS_CACHE_LOCK:
+        stale = [k for k in _FUNDAMENTALS_CACHE if k[1] != today_utc]
+        for k in stale:
+            _FUNDAMENTALS_CACHE.pop(k, None)
+        _FUNDAMENTALS_CACHE[cache_key] = dict(fund)
+    return fund
+
+
+def get_cached_closes(yahoo_symbol: str) -> list[float]:
+    """Return cached daily closing prices for a symbol if present in the 5y history cache."""
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _HISTORY_CACHE_LOCK:
+        entry = _HISTORY_5Y_CACHE.get((yahoo_symbol, today_utc))
+        if entry is not None:
+            return list(entry[0])
+        for (sym, _dt), val in _HISTORY_5Y_CACHE.items():
+            if sym == yahoo_symbol:
+                return list(val[0])
+    return []
+
+
+def compute_return_correlation(
+    closes_a: list[float],
+    closes_b: list[float],
+    window: int = 60,
+) -> float | None:
+    """Compute Pearson correlation of daily percentage returns over the last `window` sessions."""
+    n = min(len(closes_a), len(closes_b), window + 1)
+    if n < 16:
+        return None
+    ca = closes_a[-n:]
+    cb = closes_b[-n:]
+    ra: list[float] = []
+    rb: list[float] = []
+    for i in range(1, n):
+        if ca[i - 1] > 0 and cb[i - 1] > 0:
+            ra.append((ca[i] - ca[i - 1]) / ca[i - 1])
+            rb.append((cb[i] - cb[i - 1]) / cb[i - 1])
+    if len(ra) < 15:
+        return None
+    mean_a = sum(ra) / len(ra)
+    mean_b = sum(rb) / len(rb)
+    cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(ra, rb))
+    var_a = sum((x - mean_a) ** 2 for x in ra)
+    var_b = sum((y - mean_b) ** 2 for y in rb)
+    if var_a <= 0 or var_b <= 0:
+        return None
+    r = cov / math.sqrt(var_a * var_b)
+    return round(max(-1.0, min(1.0, r)), 2)
+
+
+def compute_high_correlations(
+    target_symbols: list[str],
+    held_symbols: list[str],
+    closes_by_symbol: dict[str, list[float]] | None = None,
+    threshold: float = 0.80,
+    window: int = 60,
+) -> dict[str, list[tuple[str, float]]]:
+    """Map each target symbol to held symbols whose 60d return correlation is >= `threshold`."""
+    closes_map = closes_by_symbol or {}
+    out: dict[str, list[tuple[str, float]]] = {}
+    unique_held = list(dict.fromkeys(s for s in held_symbols if s))
+    for sym in target_symbols:
+        ca = closes_map.get(sym) or get_cached_closes(sym)
+        if len(ca) < 16:
+            continue
+        matches: list[tuple[str, float]] = []
+        for h in unique_held:
+            if h == sym:
+                continue
+            cb = closes_map.get(h) or get_cached_closes(h)
+            if len(cb) < 16:
+                continue
+            r = compute_return_correlation(ca, cb, window=window)
+            if r is not None and r >= threshold:
+                matches.append((h, r))
+        if matches:
+            matches.sort(key=lambda pair: -pair[1])
+            out[sym] = matches
+    return out
 
 
 def fetch_upcoming_earnings_days(yahoo_symbol: str, window_days: int = 14) -> int | None:
@@ -464,6 +606,10 @@ def fetch_symbol_snapshot(
         if any(kw in n["title"].lower() for kw in CATALYST_KEYWORDS)
     ]
 
+    recent_closes = get_cached_closes(yahoo_symbol)
+    if price is not None:
+        recent_closes = (recent_closes + [float(price)])[-65:]
+
     return {
         "yahoo_symbol": yahoo_symbol,
         "t212_ticker": t212_ticker,
@@ -476,6 +622,7 @@ def fetch_symbol_snapshot(
         "volume": volume,
         "move_threshold_pct": move_threshold_pct,
         "technicals": technicals,
+        "recent_closes": recent_closes,
         "news": news_items,
         "catalysts": catalysts,
     }

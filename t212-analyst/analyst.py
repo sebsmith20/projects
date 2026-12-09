@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 try:
@@ -405,6 +405,21 @@ def _apply_dynamic_buy_sizing(
         idea["allocation_pct"] = round(alloc_pct, 1)
         idea["estimated_cost"] = round(qty * price_acct, 2)
         idea["account_currency"] = settings.account_currency
+        idea["entry_price"] = round(quote_price, 4)
+
+        tech = (snap or {}).get("technicals") or {}
+        tags: list[str] = []
+        if tech.get("ma_buy_opp"):
+            tags.append("maBuyOpp")
+        if tech.get("vslrt_state") == "oversold":
+            tags.append("vslrt_oversold")
+        if (tech.get("return_5y_pct") or 0) >= 50.0:
+            tags.append("compounder")
+        if (tech.get("return_20d_pct") or 0) >= 5.0:
+            tags.append("momentum")
+        if not tags:
+            tags.append("general")
+        idea["signal_tags"] = ",".join(tags)
 
     return raw
 
@@ -514,6 +529,40 @@ def _build_llm_prompt(
         market_snapshots, held_tickers, limit=focus_limit
     )
 
+    # Precompute 60-day return correlations against held positions
+    held_yahoo_syms: list[str] = []
+    closes_map: dict[str, list[float]] = {}
+    for m in market_snapshots:
+        ys = m.get("yahoo_symbol")
+        if not ys:
+            continue
+        rc = m.get("recent_closes")
+        if isinstance(rc, list) and len(rc) >= 16:
+            closes_map[ys] = rc
+        if m.get("t212_ticker") in held_tickers:
+            held_yahoo_syms.append(ys)
+    if not held_yahoo_syms and held_tickers:
+        try:
+            from market_data import t212_to_yahoo_symbol
+
+            held_yahoo_syms = [t212_to_yahoo_symbol(t) for t in held_tickers if t]
+        except Exception:
+            pass
+
+    high_corrs: dict[str, list[tuple[str, float]]] = {}
+    if held_yahoo_syms:
+        try:
+            from market_data import compute_high_correlations
+
+            high_corrs = compute_high_correlations(
+                [m["yahoo_symbol"] for m in detailed_snaps if m.get("yahoo_symbol")],
+                held_yahoo_syms,
+                closes_by_symbol=closes_map,
+                threshold=0.80,
+            )
+        except Exception:
+            high_corrs = {}
+
     detailed_market = []
     for m in detailed_snaps:
         t = m.get("technicals") or {}
@@ -540,6 +589,32 @@ def _build_llm_prompt(
             except Exception:
                 earn_days = None
 
+        fund_str = None
+        if not compact:
+            fund_data = m.get("fundamentals")
+            if fund_data is None:
+                try:
+                    from market_data import fetch_fundamentals
+
+                    fund_data = fetch_fundamentals(m["yahoo_symbol"])
+                except Exception:
+                    fund_data = {}
+            if isinstance(fund_data, dict) and fund_data:
+                fparts: list[str] = []
+                if fund_data.get("forward_pe") is not None:
+                    fparts.append(f"PE:{fund_data['forward_pe']}")
+                if fund_data.get("rev_growth_pct") is not None:
+                    fparts.append(f"Rev:{fund_data['rev_growth_pct']:+.0f}%")
+                if fund_data.get("profit_margin_pct") is not None:
+                    fparts.append(f"Mgn:{fund_data['profit_margin_pct']:.0f}%")
+                if fund_data.get("debt_to_equity") is not None:
+                    fparts.append(f"DE:{fund_data['debt_to_equity']:.0f}")
+                if fparts:
+                    fund_str = ",".join(fparts)
+
+        corr_matches = high_corrs.get(m["yahoo_symbol"])
+        corr_list = [f"{sym}:{r:.2f}" for sym, r in corr_matches[:2]] if corr_matches else None
+
         entry: dict[str, Any] = {
             "sym": m["yahoo_symbol"],
             "t212": m.get("t212_ticker"),
@@ -556,6 +631,8 @@ def _build_llm_prompt(
             "ema200": t.get("ema_200"),
             "maBuyOpp": True if t.get("ma_buy_opp") else None,
             "vslrt": vslrt_str,
+            "fund": fund_str,
+            "hiCorr": corr_list,
             "earnIn": f"{earn_days}d" if earn_days is not None else None,
             "52wH%": t.get("pct_from_52w_high"),
             "volX": t.get("volume_ratio_20d"),
@@ -642,6 +719,8 @@ def _build_llm_prompt(
         "Rules:\n"
         "- Diversify BUYs across sectors; compare short-term (`5d%`/`20d%`) vs 5y compounders (`5y%`).\n"
         "- Buying opportunity: `maBuyOpp:true` (touching/below 100/200d MA) or VSLRT `oversold` (z<=-1.8).\n"
+        "- Quality filter (`fund`): avoid value traps (negative rev growth + negative margins + high D/E) even on MA dips.\n"
+        "- Hidden concentration (`hiCorr`>=0.80): avoid stacking BUYs highly correlated with current holdings; note in `risk_flags`.\n"
         "- Avoid chasing overbought (RSI>65 or VSLRT `overbought` z>=+1.8); use HOLD or pullback LIMIT.\n"
         "- Earnings (`earnIn`<=7d): warn in `risk_flags` and avoid aggressive MARKET buys.\n"
         "- Do NOT duplicate todays_prior_proposals.\n"
@@ -921,19 +1000,140 @@ def generate_briefing(
     return _format_briefing_markdown(raw, name_map), raw
 
 
+def compute_benchmark_comparison(
+    history: list[dict[str, Any]],
+    days: int = 7,
+) -> dict[str, Any] | None:
+    """Compare deposit-adjusted (Modified Dietz) portfolio return vs SPY over the requested window."""
+    if len(history) < 2:
+        return None
+    latest = history[-1]
+    latest_date = str(latest.get("snapshot_date") or "")
+    try:
+        latest_dt = datetime.strptime(latest_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        target_cutoff = (latest_dt - timedelta(days=days)).strftime("%Y-%m-%d")
+    except ValueError:
+        target_cutoff = ""
+
+    start = history[0]
+    if target_cutoff:
+        for row in history[:-1]:
+            if str(row.get("snapshot_date") or "") >= target_cutoff:
+                start = row
+                break
+        # Prefer the snapshot immediately at or before target_cutoff if available
+        for row in reversed(history[:-1]):
+            if str(row.get("snapshot_date") or "") <= target_cutoff:
+                start = row
+                break
+
+    if start is latest:
+        return None
+
+    start_total = float(start.get("total_equity", 0.0) or 0.0)
+    latest_total = float(latest.get("total_equity", 0.0) or 0.0)
+    start_ppl = float(start.get("ppl", 0.0) or 0.0)
+    latest_ppl = float(latest.get("ppl", 0.0) or 0.0)
+
+    pnl_delta = latest_ppl - start_ppl
+    net_flow = (latest_total - start_total) - pnl_delta
+    base = start_total + 0.5 * net_flow
+    if base <= 0:
+        return None
+
+    port_ret = (pnl_delta / base) * 100.0
+    start_spy = start.get("spy_price")
+    latest_spy = latest.get("spy_price")
+    spy_ret: float | None = None
+    alpha: float | None = None
+    if start_spy and latest_spy and float(start_spy) > 0:
+        spy_ret = ((float(latest_spy) - float(start_spy)) / float(start_spy)) * 100.0
+        alpha = port_ret - spy_ret
+
+    return {
+        "start_date": str(start.get("snapshot_date") or ""),
+        "end_date": latest_date,
+        "portfolio_ret_pct": round(port_ret, 2),
+        "spy_ret_pct": round(spy_ret, 2) if spy_ret is not None else None,
+        "alpha_pct": round(alpha, 2) if alpha is not None else None,
+    }
+
+
+def compute_signal_attribution(
+    proposals: list[dict[str, Any]],
+    current_prices: dict[str, float],
+) -> dict[str, Any]:
+    """Evaluate BUY proposal hit-rate & average return by execution status and signal tag."""
+    executed_rets: list[float] = []
+    skipped_rets: list[float] = []
+    by_tag: dict[str, list[float]] = {}
+
+    for p in proposals:
+        if str(p.get("action", "")).upper() != "BUY":
+            continue
+        entry = p.get("entry_price") or p.get("limit_price")
+        if not entry or float(entry) <= 0:
+            continue
+        ys = str(p.get("yahoo_symbol") or "")
+        t212 = str(p.get("t212_ticker") or "")
+        cur = current_prices.get(ys) or current_prices.get(t212)
+        if not cur or cur <= 0:
+            continue
+
+        ret_pct = ((float(cur) - float(entry)) / float(entry)) * 100.0
+        status = str(p.get("status") or "").upper()
+        if status == "EXECUTED":
+            executed_rets.append(ret_pct)
+        elif status in {"REJECTED", "EXPIRED"}:
+            skipped_rets.append(ret_pct)
+
+        raw_tags = str(p.get("signal_tags") or "general")
+        for tag in [t.strip() for t in raw_tags.split(",") if t.strip()]:
+            by_tag.setdefault(tag, []).append(ret_pct)
+
+    def _summarize(vals: list[float]) -> dict[str, Any]:
+        if not vals:
+            return {"count": 0, "win_rate_pct": None, "avg_ret_pct": None}
+        wins = sum(1 for v in vals if v > 0)
+        return {
+            "count": len(vals),
+            "win_rate_pct": round((wins / len(vals)) * 100.0, 1),
+            "avg_ret_pct": round(sum(vals) / len(vals), 2),
+        }
+
+    return {
+        "executed": _summarize(executed_rets),
+        "skipped": _summarize(skipped_rets),
+        "by_signal": {tag: _summarize(vals) for tag, vals in sorted(by_tag.items())},
+    }
+
+
 def build_weekly_scorecard(
     positions: list[dict[str, Any]],
     executed_proposals: list[dict[str, Any]],
     market_snapshots: list[dict[str, Any]],
     account_currency: str = "GBP",
+    benchmark_7d: dict[str, Any] | None = None,
+    signal_stats: dict[str, Any] | None = None,
 ) -> str:
-    """Build a concise Friday scorecard summarizing open P&L and executed trades from the past 7 days."""
+    """Build a concise Friday scorecard summarizing open P&L, SPY benchmark, signal hit-rate, and executed trades."""
     names = _build_name_map(market_snapshots)
     snap_lookup = _build_snapshot_lookup(market_snapshots)
     lines = ["", "Weekly Friday Scorecard (Last 7 Days)"]
 
     total_ppl = sum(float(p.get("ppl", 0) or 0) for p in positions)
     lines.append(f"- Open Positions: {len(positions)} | Total Open P&L: {total_ppl:+.2f} {account_currency}")
+
+    if benchmark_7d:
+        p_ret = benchmark_7d["portfolio_ret_pct"]
+        s_ret = benchmark_7d.get("spy_ret_pct")
+        alpha = benchmark_7d.get("alpha_pct")
+        if s_ret is not None and alpha is not None:
+            lines.append(
+                f"- 7d Return vs SPY: Portfolio {p_ret:+.2f}% | SPY {s_ret:+.2f}% | Alpha {alpha:+.2f}%"
+            )
+        else:
+            lines.append(f"- 7d Return: Portfolio {p_ret:+.2f}%")
 
     if positions:
         ranked_pos = sorted(
@@ -945,6 +1145,13 @@ def build_weekly_scorecard(
         top_t = str(top.get("ticker") or "")
         top_name = names.get(top_t, top_t)
         lines.append(f"- Top Open Winner: {top_name} ({float(top.get('ppl', 0) or 0):+.2f} {account_currency})")
+
+    if signal_stats and signal_stats.get("executed", {}).get("count", 0) > 0:
+        ex = signal_stats["executed"]
+        lines.append(
+            f"- Executed Signal Hit-Rate: {ex['win_rate_pct']:.0f}% wins "
+            f"(avg {ex['avg_ret_pct']:+.2f}% across {ex['count']} tracked BUYs)"
+        )
 
     if not executed_proposals:
         lines.append("- Executed Trades (7d): None")

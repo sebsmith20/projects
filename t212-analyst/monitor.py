@@ -14,7 +14,13 @@ try:
 except ImportError:
     from backports.zoneinfo import ZoneInfo  # type: ignore[no-redef]
 
-from analyst import build_weekly_scorecard, evaluate_trigger, generate_briefing
+from analyst import (
+    build_weekly_scorecard,
+    compute_benchmark_comparison,
+    compute_signal_attribution,
+    evaluate_trigger,
+    generate_briefing,
+)
 from config import Settings, configure_logging, load_settings
 from market_data import collect_market_universe, fetch_macro_context, load_watchlist
 from notifier import send_notifications
@@ -71,6 +77,12 @@ def run_cycle(
     storage.save_market_snapshots(market_snapshots)
     logger.info("Saved %d external market/news snapshots.", len(market_snapshots))
 
+    spy_price = next(
+        (float(m["price"]) for m in market_snapshots if m.get("yahoo_symbol") == "SPY" and m.get("price")),
+        None,
+    )
+    storage.save_benchmark_snapshot(settings.t212_env, cash_data, spy_price)
+
     last_date = storage.get_last_briefing_date()
     today_utc_prefix = datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%d")
     todays_events = storage.get_todays_briefing_events(today_utc_prefix)
@@ -110,11 +122,24 @@ def run_cycle(
         "[slot 15:30]" in trigger_reason or "Daily summary" in trigger_reason
     ):
         executed_7d = storage.get_recent_executed_proposals(days=7)
+        bench_hist = storage.get_benchmark_history(days=35)
+        bench_7d = compute_benchmark_comparison(bench_hist, days=7)
+        cur_prices = {
+            str(m["yahoo_symbol"]): float(m["price"])
+            for m in market_snapshots
+            if m.get("yahoo_symbol") and m.get("price")
+        }
+        for m in market_snapshots:
+            if m.get("t212_ticker") and m.get("price"):
+                cur_prices[str(m["t212_ticker"])] = float(m["price"])
+        sig_stats = compute_signal_attribution(storage.get_proposal_history(days=90), cur_prices)
         summary_md += "\n" + build_weekly_scorecard(
             positions=positions,
             executed_proposals=executed_7d,
             market_snapshots=market_snapshots,
             account_currency=settings.account_currency,
+            benchmark_7d=bench_7d,
+            signal_stats=sig_stats,
         )
 
     briefing_id, proposal_ids = storage.save_briefing_and_proposals(

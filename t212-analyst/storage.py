@@ -89,7 +89,21 @@ class Storage:
                     daily_num INTEGER,
                     proposal_date TEXT,
                     estimated_cost REAL,
-                    account_currency TEXT
+                    account_currency TEXT,
+                    entry_price REAL,
+                    signal_tags TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS benchmark_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    snapshot_date TEXT NOT NULL UNIQUE,
+                    timestamp TEXT NOT NULL,
+                    env TEXT NOT NULL,
+                    total_equity REAL NOT NULL,
+                    invested REAL NOT NULL,
+                    free_cash REAL NOT NULL,
+                    ppl REAL NOT NULL,
+                    spy_price REAL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_proposals_status
@@ -103,11 +117,57 @@ class Storage:
                 "ALTER TABLE trade_proposals ADD COLUMN proposal_date TEXT;",
                 "ALTER TABLE trade_proposals ADD COLUMN estimated_cost REAL;",
                 "ALTER TABLE trade_proposals ADD COLUMN account_currency TEXT;",
+                "ALTER TABLE trade_proposals ADD COLUMN entry_price REAL;",
+                "ALTER TABLE trade_proposals ADD COLUMN signal_tags TEXT;",
             ):
                 try:
                     conn.execute(alter_sql)
                 except sqlite3.OperationalError:
                     pass
+
+    def save_benchmark_snapshot(
+        self,
+        env: str,
+        cash_data: dict[str, Any],
+        spy_price: float | None,
+        snapshot_date: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        sdate = snapshot_date or now[:10]
+        free = float(cash_data.get("free", 0.0) or 0.0)
+        invested = float(cash_data.get("invested", 0.0) or 0.0)
+        total = float(cash_data.get("total") or (free + invested) or 0.0)
+        ppl = float(cash_data.get("ppl", 0.0) or 0.0)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO benchmark_snapshots
+                    (snapshot_date, timestamp, env, total_equity, invested, free_cash, ppl, spy_price)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(snapshot_date) DO UPDATE SET
+                    timestamp = excluded.timestamp,
+                    env = excluded.env,
+                    total_equity = excluded.total_equity,
+                    invested = excluded.invested,
+                    free_cash = excluded.free_cash,
+                    ppl = excluded.ppl,
+                    spy_price = COALESCE(excluded.spy_price, benchmark_snapshots.spy_price)
+                """,
+                (sdate, now, env, total, invested, free, ppl, spy_price),
+            )
+
+    def get_benchmark_history(self, days: int = 35) -> list[dict[str, Any]]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM benchmark_snapshots
+                WHERE snapshot_date >= ?
+                ORDER BY snapshot_date ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def save_portfolio_snapshot(
         self,
@@ -222,6 +282,19 @@ class Storage:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_proposal_history(self, days: int = 90) -> list[dict[str, Any]]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM trade_proposals
+                WHERE action = 'BUY' AND created_at >= ?
+                ORDER BY id DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def save_briefing_and_proposals(
         self,
         trigger_reason: str,
@@ -275,14 +348,23 @@ class Storage:
 
                     est_cost = idea.get("estimated_cost")
                     acct_ccy = idea.get("account_currency")
+                    entry_price = idea.get("entry_price")
+                    raw_tags = idea.get("signal_tags")
+                    if isinstance(raw_tags, list):
+                        signal_tags = ",".join(str(t) for t in raw_tags if t)
+                    elif raw_tags:
+                        signal_tags = str(raw_tags)
+                    else:
+                        signal_tags = None
+
                     p_cur = conn.execute(
                         """
                         INSERT INTO trade_proposals (
                             briefing_id, created_at, updated_at, t212_ticker, yahoo_symbol,
                             action, quantity, order_type, limit_price, reasoning,
                             status, idempotency_key, daily_num, proposal_date,
-                            estimated_cost, account_currency
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
+                            estimated_cost, account_currency, entry_price, signal_tags
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             briefing_id,
@@ -300,6 +382,8 @@ class Storage:
                             today,
                             float(est_cost) if est_cost is not None else None,
                             str(acct_ccy) if acct_ccy else None,
+                            float(entry_price) if entry_price is not None else None,
+                            signal_tags,
                         ),
                     )
                     next_daily_num += 1
