@@ -840,24 +840,29 @@ def generate_briefing(
 
     last_error = ""
     used_compact = False
+    is_gemini4 = "gemini-4" in (settings.llm_model or "").lower()
     for attempt in range(1, 4):
         try:
+            body: dict[str, Any] = {
+                "model": settings.llm_model,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": "You are a concise, risk-aware equity analyst."},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            if is_gemini4:
+                body["reasoning_effort"] = "low"
+            else:
+                body["temperature"] = 0.0
             resp = requests.post(
                 f"{base_url}/chat/completions",
                 headers={
                     "Authorization": f"Bearer {settings.llm_api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": settings.llm_model,
-                    "temperature": 0.0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": "You are a concise, risk-aware equity analyst."},
-                        {"role": "user", "content": prompt},
-                    ],
-                },
-                timeout=60,
+                json=body,
+                timeout=150,
             )
             if resp.ok:
                 data = resp.json()

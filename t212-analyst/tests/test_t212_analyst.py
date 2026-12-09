@@ -897,6 +897,49 @@ def test_llm_http_413_retries_with_compact_prompt(tmp_path: Path, monkeypatch) -
     assert raw["portfolio_pnl_impact"] == "OK"
 
 
+def test_gemini4_uses_low_reasoning_effort_and_extended_timeout(tmp_path: Path, monkeypatch) -> None:
+    import analyst
+    from unittest.mock import MagicMock
+
+    settings = _make_settings(
+        tmp_path,
+        llm_api_key="AIza-test",
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        llm_model="gemini-4-hydrogen",
+    )
+    captured: dict[str, object] = {}
+
+    def fake_post(url, headers=None, json=None, timeout=60):
+        captured["json"] = json
+        captured["timeout"] = timeout
+        resp = MagicMock()
+        resp.ok = True
+        resp.status_code = 200
+        resp.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"portfolio_pnl_impact":"OK","key_news_catalysts":[],"risk_flags":[],"trade_ideas":[]}'
+                    }
+                }
+            ]
+        }
+        return resp
+
+    monkeypatch.setattr(analyst.requests, "post", fake_post)
+    analyst.generate_briefing(
+        settings=settings,
+        positions=[],
+        cash_data={"free": 100.0},
+        market_snapshots=[],
+        trigger_reason="Test",
+    )
+    assert captured["timeout"] == 150
+    assert captured["json"]["reasoning_effort"] == "low"
+    assert "temperature" not in captured["json"]
+
+
+
 
 
 
