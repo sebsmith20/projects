@@ -819,6 +819,85 @@ def test_telegram_inline_keyboard_and_callback_query(tmp_path: Path) -> None:
     assert storage.get_proposal(pid)["status"] == "EXECUTED"
 
 
+def test_small_cash_pot_concentrates_on_top_buy_instead_of_zeroing_all(tmp_path: Path) -> None:
+    from analyst import _apply_dynamic_buy_sizing
+
+    settings = _make_settings(
+        tmp_path,
+        account_currency="GBP",
+        cash_buffer_pct=10.0,
+        max_single_buy_pct=50.0,
+        min_trade_amount=5.0,
+    )
+    # 10.77 GBP free -> 9.693 deployable -> can only afford 1 trade >= 5.0 GBP
+    cash_data = {"free": 10.77, "invested": 100.0, "total": 110.77}
+    snaps = [
+        {"yahoo_symbol": "MU", "t212_ticker": "MU_US_EQ", "price": 100.0, "currency": "GBP"},
+        {"yahoo_symbol": "VST", "t212_ticker": "VST_US_EQ", "price": 100.0, "currency": "GBP"},
+        {"yahoo_symbol": "IONQ", "t212_ticker": "IONQ_US_EQ", "price": 50.0, "currency": "GBP"},
+    ]
+    raw = {
+        "trade_ideas": [
+            {"action": "BUY", "t212_ticker": "MU_US_EQ", "yahoo_symbol": "MU", "order_type": "MARKET", "quantity": 0.0, "allocation_pct": 25.0},
+            {"action": "BUY", "t212_ticker": "VST_US_EQ", "yahoo_symbol": "VST", "order_type": "MARKET", "quantity": 0.0, "allocation_pct": 20.0},
+            {"action": "BUY", "t212_ticker": "IONQ_US_EQ", "yahoo_symbol": "IONQ", "order_type": "MARKET", "quantity": 0.0, "allocation_pct": 20.0},
+        ]
+    }
+    res = _apply_dynamic_buy_sizing(raw, cash_data, snaps, settings)
+    mu, vst, ionq = res["trade_ideas"]
+    assert mu["quantity"] > 0.0
+    assert mu["estimated_cost"] >= 5.0
+    assert vst["quantity"] == 0.0
+    assert ionq["quantity"] == 0.0
+
+
+def test_llm_http_413_retries_with_compact_prompt(tmp_path: Path, monkeypatch) -> None:
+    import analyst
+    from unittest.mock import MagicMock
+
+    settings = _make_settings(tmp_path, llm_api_key="key-123")
+    calls: list[int] = []
+
+    def fake_post(url, headers=None, json=None, timeout=60):
+        prompt_len = len(json["messages"][1]["content"])
+        calls.append(prompt_len)
+        resp = MagicMock()
+        if len(calls) == 1:
+            resp.ok = False
+            resp.status_code = 413
+            resp.text = "Request too large"
+            return resp
+        resp.ok = True
+        resp.status_code = 200
+        resp.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"portfolio_pnl_impact":"OK","key_news_catalysts":[],"risk_flags":[],"trade_ideas":[]}'
+                    }
+                }
+            ]
+        }
+        return resp
+
+    monkeypatch.setattr(analyst.requests, "post", fake_post)
+    snaps = [
+        {"yahoo_symbol": f"S{i}", "t212_ticker": f"S{i}_US_EQ", "price": 100.0, "change_pct": 1.0, "catalysts": ["Big news headline here"], "news": [{"title": "Another headline"}]}
+        for i in range(15)
+    ]
+    md, raw = analyst.generate_briefing(
+        settings=settings,
+        positions=[],
+        cash_data={"free": 100.0},
+        market_snapshots=snaps,
+        trigger_reason="Test",
+    )
+    assert len(calls) == 2
+    assert calls[1] < calls[0]  # compact retry is strictly smaller
+    assert raw["portfolio_pnl_impact"] == "OK"
+
+
+
 
 
 

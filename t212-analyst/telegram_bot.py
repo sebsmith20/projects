@@ -6,6 +6,7 @@ Uses pure-Python `requests` long-polling (no extra dependencies or native DLLs).
 
 from __future__ import annotations
 
+import json
 import logging
 import signal
 import sys
@@ -18,7 +19,7 @@ import requests
 from config import Settings, configure_logging, load_settings
 from executor import approve_and_execute
 from monitor import run_cycle
-from notifier import load_watchlist_name_map
+from notifier import build_telegram_inline_keyboard, load_watchlist_name_map
 from storage import Storage
 from t212_client import Trading212Client
 
@@ -59,11 +60,14 @@ class TelegramBot:
         t212 = str(prop.get("t212_ticker") or "")
         return names.get(ys) or names.get(t212) or ys or t212
 
-    def send_text(self, text: str) -> None:
+    def send_text(self, text: str, reply_markup: dict[str, object] | None = None) -> None:
         try:
+            payload: dict[str, object] = {"chat_id": self.allowed_chat_id, "text": text[:4000]}
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
             resp = requests.post(
                 f"{self.base_url}/sendMessage",
-                json={"chat_id": self.allowed_chat_id, "text": text[:4000]},
+                json=payload,
                 timeout=15,
             )
             if not resp.ok:
@@ -259,7 +263,7 @@ class TelegramBot:
     def poll_once(self, timeout: int = 30) -> None:
         params: dict[str, Any] = {
             "timeout": timeout,
-            "allowed_updates": ["message", "callback_query"],
+            "allowed_updates": json.dumps(["message", "callback_query"]),
         }
         if self._offset is not None:
             params["offset"] = self._offset
@@ -294,7 +298,12 @@ class TelegramBot:
 
             logger.info("Authorized Telegram command: %s", text)
             reply = self._handle_command(text)
-            self.send_text(reply)
+            reply_markup = None
+            cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
+            if cmd == "/list":
+                pending = self.storage.list_proposals(status="PENDING", limit=15)
+                reply_markup = build_telegram_inline_keyboard(pending)
+            self.send_text(reply, reply_markup=reply_markup)
 
     def run_forever(self) -> None:
         logger.info(

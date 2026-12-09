@@ -312,13 +312,40 @@ def _apply_dynamic_buy_sizing(
     equal_share = 100.0 / len(buy_ideas)
     allocs = [a if a is not None else equal_share for a in parsed_allocs]
 
+    # If the cash pot is too small to fund all BUY ideas at >= min_trade_amount,
+    # concentrate it onto the top-K highest-conviction BUY ideas so at least 1
+    # real approvable order is generated instead of zeroing every BUY to 0.0 shares.
+    max_affordable = max(1, int(deployable_cash // settings.min_trade_amount))
+    if len(buy_ideas) > max_affordable:
+        ranked_indices = sorted(
+            range(len(buy_ideas)),
+            key=lambda idx: (-allocs[idx], idx),
+        )
+        funded_set = set(ranked_indices[:max_affordable])
+        allocs = [allocs[i] if i in funded_set else 0.0 for i in range(len(buy_ideas))]
+
     if settings.max_single_buy_pct > 0:
-        allocs = [min(a, settings.max_single_buy_pct) for a in allocs]
+        min_pct_for_trade = (
+            (settings.min_trade_amount / deployable_cash) * 100.0
+            if deployable_cash > 0
+            else 0.0
+        )
+        effective_max_pct = (
+            max(settings.max_single_buy_pct, min_pct_for_trade)
+            if max_affordable == 1
+            else settings.max_single_buy_pct
+        )
+        allocs = [min(a, effective_max_pct) for a in allocs]
 
     total_alloc = sum(allocs)
     if total_alloc > 100.0 and total_alloc > 0:
         scale = 100.0 / total_alloc
         allocs = [a * scale for a in allocs]
+    elif max_affordable == 1 and 0 < total_alloc < 100.0:
+        # Ensure the single affordable BUY gets at least min_trade_amount if max_single_buy_pct allows
+        for i, a in enumerate(allocs):
+            if a > 0 and deployable_cash * (a / 100.0) < settings.min_trade_amount:
+                allocs[i] = min(100.0, (settings.min_trade_amount / deployable_cash) * 100.0)
 
     for idea, alloc_pct in zip(buy_ideas, allocs):
         target_cash = deployable_cash * (alloc_pct / 100.0)
@@ -479,22 +506,28 @@ def _build_llm_prompt(
     macro_context: dict[str, Any] | None = None,
     todays_proposals: list[dict[str, Any]] | None = None,
     settings: Settings | None = None,
+    compact: bool = False,
 ) -> str:
     held_tickers = {p.get("ticker") for p in positions if p.get("ticker")}
+    focus_limit = 6 if compact else 10
     detailed_snaps, compact_snaps = _select_sector_diversified_focus(
-        market_snapshots, held_tickers, limit=12
+        market_snapshots, held_tickers, limit=focus_limit
     )
 
     detailed_market = []
     for m in detailed_snaps:
         t = m.get("technicals") or {}
-        cats = [c[:75] for c in (m.get("catalysts") or [])[:1]]
+        cats = [] if compact else [c[:60] for c in (m.get("catalysts") or [])[:1]]
         cat_set = set(m.get("catalysts") or [])
-        news = [
-            n["title"][:75]
-            for n in (m.get("news") or [])
-            if n.get("title") and n["title"] not in cat_set
-        ][:1]
+        news = (
+            []
+            if compact
+            else [
+                n["title"][:60]
+                for n in (m.get("news") or [])
+                if n.get("title") and n["title"] not in cat_set
+            ][:1]
+        )
         vslrt_str = None
         if t.get("vslrt_z") is not None and t.get("vslrt_slope_pct") is not None:
             vslrt_str = f"{t['vslrt_slope_pct']:+.1f}%/z={t['vslrt_z']:+.1f}({t.get('vslrt_state', '')})"
@@ -510,7 +543,7 @@ def _build_llm_prompt(
         entry: dict[str, Any] = {
             "sym": m["yahoo_symbol"],
             "t212": m.get("t212_ticker"),
-            "sec": m.get("sector", "Other"),
+            "sec": str(m.get("sector", "Other"))[:12],
             "px": m.get("price"),
             "chg%": m.get("change_pct"),
             "5d%": t.get("return_5d_pct"),
@@ -518,10 +551,6 @@ def _build_llm_prompt(
             "1y%": t.get("return_1y_pct"),
             "5y%": t.get("return_5y_pct"),
             "rsi": t.get("rsi_14"),
-            "sma20": t.get("sma_20"),
-            "sma50": t.get("sma_50"),
-            "sma100": t.get("sma_100"),
-            "sma200": t.get("sma_200"),
             "ema20": t.get("ema_20"),
             "ema100": t.get("ema_100"),
             "ema200": t.get("ema_200"),
@@ -537,22 +566,21 @@ def _build_llm_prompt(
             entry["news"] = news
         detailed_market.append({k: v for k, v in entry.items() if v is not None})
 
-    other_watchlist = {}
-    for m in compact_snaps:
-        t = m.get("technicals") or {}
-        sec_short = str(m.get("sector") or "Oth")[:5]
-        parts = [f"{sec_short}:{m.get('change_pct') or 0:+.1f}%"]
-        if t.get("return_20d_pct") is not None:
-            parts.append(f"20d:{t['return_20d_pct']}%")
-        if t.get("return_5y_pct") is not None:
-            parts.append(f"5y:{t['return_5y_pct']}%")
-        if t.get("rsi_14") is not None:
-            parts.append(f"R:{t['rsi_14']}")
-        if t.get("vslrt_state") in {"oversold", "overbought"}:
-            parts.append(f"V:{t['vslrt_state'][:4]}")
-        if t.get("ma_buy_opp"):
-            parts.append("MAopp")
-        other_watchlist[m["yahoo_symbol"]] = ",".join(parts)
+    other_watchlist: dict[str, str] = {}
+    if not compact:
+        for m in compact_snaps[:16]:
+            t = m.get("technicals") or {}
+            sec_short = str(m.get("sector") or "Oth")[:5]
+            parts = [f"{sec_short}:{m.get('change_pct') or 0:+.1f}%"]
+            if t.get("return_5y_pct") is not None:
+                parts.append(f"5y:{t['return_5y_pct']}%")
+            if t.get("rsi_14") is not None:
+                parts.append(f"R:{t['rsi_14']}")
+            if t.get("vslrt_state") in {"oversold", "overbought"}:
+                parts.append(f"V:{t['vslrt_state'][:4]}")
+            if t.get("ma_buy_opp"):
+                parts.append("MAopp")
+            other_watchlist[m["yahoo_symbol"]] = ",".join(parts)
 
     acct_ccy = settings.account_currency if settings else "GBP"
     max_single_pct = settings.max_single_buy_pct if settings else 50.0
@@ -572,10 +600,10 @@ def _build_llm_prompt(
             "qty": p.get("quantity"),
             "st": p.get("status"),
         }
-        for p in (todays_proposals or [])[-10:]
+        for p in (todays_proposals or [])[-6:]
     ]
 
-    context = {
+    context: dict[str, Any] = {
         "trigger": trigger_reason,
         "macro": macro_context or {},
         "cash": {
@@ -599,45 +627,27 @@ def _build_llm_prompt(
         ],
         "todays_prior_proposals": compact_prior,
         "focus_tickers": detailed_market,
-        "other_watchlist": other_watchlist,
     }
+    if other_watchlist:
+        context["other_watchlist"] = other_watchlist
 
     return (
-        "You are a disciplined portfolio risk analyst assisting a human trader on Trading 212.\n"
-        "Synthesize the macro regime (VIX, 10Y yield, DXY, GBP/USD, Gold, Oil), "
-        "technical indicators (RSI-14, SMA-20/50/100/200, EMA-20/100/200, VSLRT Volume-Supported Linear Regression Trend, 52w high distance, volume ratio), "
-        "short-term vs 5-year return track record, news catalysts, and portfolio cash/P&L below.\n"
-        "Return ONLY valid JSON with this exact schema:\n"
-        "{\n"
-        '  "portfolio_pnl_impact": "concise 1-2 sentence summary including macro backdrop",\n'
-        '  "key_news_catalysts": ["top 1-5 highest-impact catalysts only, ranked by importance"],\n'
-        '  "risk_flags": ["top 1-5 most important risks only (macro/technical/concentration), ranked by severity"],\n'
-        "  \"trade_ideas\": [\n"
-        "    {\n"
-        '      "t212_ticker": "<exact t212 code from DATA>",\n'
-        '      "yahoo_symbol": "<exact sym from DATA>",\n'
-        '      "action": "BUY" | "SELL" | "HOLD",\n'
-        '      "allocation_pct": 25.0,\n'
-        '      "quantity": 0.0,\n'
-        '      "order_type": "MARKET" | "LIMIT",\n'
-        '      "limit_price": null,\n'
-        '      "reasoning": "concise rationale citing technicals, macro, and catalysts"\n'
-        "    }\n"
-        "  ]\n"
-        "}\n"
+        "You are a disciplined Trading 212 portfolio risk analyst. Return ONLY valid JSON:\n"
+        '{"portfolio_pnl_impact":"1-2 sentences incl. macro",'
+        '"key_news_catalysts":["top 1-5"],'
+        '"risk_flags":["top 1-5"],'
+        '"trade_ideas":[{"t212_ticker":"<t212>","yahoo_symbol":"<sym>","action":"BUY|SELL|HOLD",'
+        '"allocation_pct":25.0,"quantity":0.0,"order_type":"MARKET|LIMIT","limit_price":null,'
+        '"reasoning":"concise rationale"}]}\n'
         "Rules:\n"
-        "- Scan ALL focus_tickers, positions, and other_watchlist across MULTIPLE sectors (Tech/Semis, Healthcare, Financials, Energy/Nuclear, Defense, Consumer Staples, Broad ETFs/Gold) — do NOT over-concentrate BUY ideas in a single sector.\n"
-        "- Prioritize the best-performing stocks in each sector when diversifying: compare short-term percentage return (`5d%`/`20d%`) against 5-year performance (`5y%`/`1y%`). Favor a short-term momentum leader when it offers a stronger near-term percentage return setup, BUT if a proven 5-year strong performer (`5y%`) is at an attractive buying opportunity (e.g., touching or below its 100/200-day moving average, RSI-14 <= 48, or meaningful discount from 52w high), buy that 5-year compounder instead.\n"
-        "- 100/200-Day Moving Average Buying Opportunity: if a stock is touching or below its 100-day or 200-day SMA/EMA (`maBuyOpp: true`, or `px <= ema100`/`ema200`/`sma100`/`sma200`), call this out as a buying opportunity.\n"
-        "- VSLRT (`vslrt` = Volume-Supported Linear Regression Trend slope & z-score): if VSLRT is in `oversold` territory (z <= -1.8), favor BUY or LIMIT buy; if VSLRT is in `overbought` territory (z >= +1.8), avoid chasing MARKET buys (prefer HOLD, LIMIT pullback, or SELL/trim if held).\n"
-        "- Coordinate with todays_prior_proposals (from earlier today, e.g. the 10:00 ET open run): do NOT duplicate already-PENDING or EXECUTED buys for the same ticker today.\n"
-        "- Upcoming Earnings (`earnIn`): if a stock reports earnings within 7 days, flag it in `risk_flags` and avoid aggressive `MARKET` buys right before binary earnings volatility (prefer `HOLD` or a conservative `LIMIT`).\n"
-        "- Wait for better opportunities: you are NOT required to spend cash every run. If a stock is extended/overbought (e.g. RSI-14 > 65 or VSLRT overbought) or macro risk is elevated, advise holding cash (HOLD) or propose a LIMIT buy at a pullback support level (e.g. near EMA-20/100/200 or SMA-20/50) instead of a MARKET buy.\n"
-        "- Pick every trade_idea warranted by factoring in risk (VIX, 10Y yield, volatility, cash/position sizing), news catalysts, and technical indicators. Do NOT artificially limit the number of trade ideas.\n"
-        f"- For BUY ideas, Trading 212 supports fractional shares: set `allocation_pct` (between 5 and {max_single_pct:.0f}% of `available_after_pending` cash) based on conviction and risk, splitting the cash pot across your BUY ideas so the total `allocation_pct` across all BUY ideas is <= 100%. Exact fractional `quantity` will be calculated dynamically from `allocation_pct` and `available_after_pending`.\n"
-        "- For SELL ideas, ONLY suggest SELL/trim when a held position is in profit (e.g. >= +20% gain or overbought on RSI/VSLRT); do NOT sell long-term holdings on temporary drawdowns. Set `allocation_pct` to 0 and `quantity` up to currently held shares.\n"
-        "- For HOLD ideas, set `quantity` to 0 and `allocation_pct` to 0.\n"
-        "- Return at most 5 items in key_news_catalysts and at most 5 items in risk_flags, dynamically ranked by importance.\n\n"
+        "- Diversify BUYs across sectors; compare short-term (`5d%`/`20d%`) vs 5y compounders (`5y%`).\n"
+        "- Buying opportunity: `maBuyOpp:true` (touching/below 100/200d MA) or VSLRT `oversold` (z<=-1.8).\n"
+        "- Avoid chasing overbought (RSI>65 or VSLRT `overbought` z>=+1.8); use HOLD or pullback LIMIT.\n"
+        "- Earnings (`earnIn`<=7d): warn in `risk_flags` and avoid aggressive MARKET buys.\n"
+        "- Do NOT duplicate todays_prior_proposals.\n"
+        f"- BUY: set `allocation_pct` (5-{max_single_pct:.0f}% of `available_after_pending`, total<=100%); fractional `quantity` is auto-sized.\n"
+        "- SELL: ONLY trim/sell held positions in profit (>=+20% or overbought); NEVER sell long-term holdings on drawdowns.\n"
+        "- HOLD: `quantity`=0, `allocation_pct`=0.\n\n"
         f"DATA:\n{json.dumps(context, separators=(',', ':'))}"
     )
 
@@ -829,6 +839,7 @@ def generate_briefing(
     )
 
     last_error = ""
+    used_compact = False
     for attempt in range(1, 4):
         try:
             resp = requests.post(
@@ -864,6 +875,20 @@ def generate_briefing(
                 return _format_briefing_markdown(raw, name_map), raw
 
             last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code == 413 and not used_compact:
+                logger.warning("LLM returned HTTP 413 (request too large); retrying with compact prompt.")
+                used_compact = True
+                prompt = _build_llm_prompt(
+                    positions,
+                    cash_data,
+                    market_snapshots,
+                    trigger_reason,
+                    macro_context=macro_context,
+                    todays_proposals=todays_proposals,
+                    settings=settings,
+                    compact=True,
+                )
+                continue
             if resp.status_code in {429, 500, 502, 503, 504} and attempt < 3:
                 wait_sec = attempt * 3
                 logger.warning(
