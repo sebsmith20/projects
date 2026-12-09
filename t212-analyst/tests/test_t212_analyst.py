@@ -939,6 +939,111 @@ def test_gemini4_uses_low_reasoning_effort_and_extended_timeout(tmp_path: Path, 
     assert "temperature" not in captured["json"]
 
 
+def test_telegram_portfolio_and_ticker_commands(tmp_path: Path, monkeypatch) -> None:
+    import json as _json
+    import telegram_bot
+    from storage import Storage
+    from unittest.mock import MagicMock
+
+    wl_path = tmp_path / "watchlist.json"
+    wl_path.write_text(
+        _json.dumps(
+            {
+                "tickers": [
+                    {
+                        "t212_ticker": "NVDA_US_EQ",
+                        "yahoo_symbol": "NVDA",
+                        "name": "NVIDIA Corp",
+                        "sector": "Technology & AI",
+                    },
+                    {
+                        "t212_ticker": "BARC_L_EQ",
+                        "yahoo_symbol": "BARC.L",
+                        "name": "Barclays plc",
+                        "sector": "Financials",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    storage = Storage(tmp_path / "pf.db")
+    settings = _make_settings(
+        tmp_path,
+        account_currency="GBP",
+        watchlist_path=wl_path,
+        profit_take_pct=20.0,
+        max_position_weight_pct=20.0,
+    )
+    t212 = MagicMock()
+    t212.get_account_cash.return_value = {"free": 200.0, "invested": 800.0, "ppl": 60.0, "total": 1000.0}
+    t212.get_positions.return_value = [
+        {"ticker": "NVDA_US_EQ", "quantity": 2.0, "averagePrice": 100.0, "currentPrice": 125.0, "ppl": 40.0},
+        {"ticker": "BARC_L_EQ", "quantity": 50.0, "averagePrice": 2.5, "currentPrice": 2.2, "ppl": -15.0},
+    ]
+
+    monkeypatch.setattr(telegram_bot, "_fetch_chart_http", lambda sym, range_str="5d": (1.25, 1.25, 0.0, None, {}, "USD"))
+    bot = telegram_bot.TelegramBot(
+        bot_token="tok",
+        allowed_chat_id="12345",
+        storage=storage,
+        client=t212,
+        env="demo",
+        watchlist_path=wl_path,
+        settings=settings,
+    )
+
+    pf_reply = bot._handle_command("/portfolio")
+    assert "Portfolio Deep-Dive (DEMO)" in pf_reply
+    assert "NVIDIA Corp (NVDA)" in pf_reply
+    assert "Profit target HIT (>= +20%)" in pf_reply
+    assert "Barclays plc (BARC.L)" in pf_reply
+    assert "Long-term hold (no drawdown sell)" in pf_reply
+    assert "Sector Breakdown:" in pf_reply
+    assert "Technology & AI:" in pf_reply
+
+    monkeypatch.setattr(
+        telegram_bot,
+        "fetch_symbol_snapshot",
+        lambda yahoo_symbol, t212_ticker=None, name=None, sector=None: {
+            "yahoo_symbol": yahoo_symbol,
+            "t212_ticker": t212_ticker,
+            "name": name or yahoo_symbol,
+            "sector": sector or "Other",
+            "currency": "USD",
+            "price": 130.5,
+            "change_pct": -2.4,
+            "technicals": {
+                "return_5d_pct": -3.1,
+                "return_20d_pct": 1.2,
+                "return_1y_pct": 45.0,
+                "return_5y_pct": 900.0,
+                "ema_20": 134.0,
+                "ema_100": 131.0,
+                "ema_200": 120.0,
+                "ma_buy_opp": True,
+                "rsi_14": 38.5,
+                "volume_ratio_20d": 1.4,
+                "pct_from_52w_high": -12.0,
+                "vslrt_slope_pct": -1.5,
+                "vslrt_z": -2.1,
+                "vslrt_state": "oversold",
+            },
+            "news": [{"title": "NVIDIA announces new AI chip"}],
+        },
+    )
+    monkeypatch.setattr(telegram_bot, "fetch_upcoming_earnings_days", lambda sym, window_days=30: 5)
+
+    tk_reply = bot._handle_command("/ticker nvda")
+    assert "NVIDIA Corp (NVDA)" in tk_reply
+    assert "BUYING OPPORTUNITY" in tk_reply
+    assert "VSLRT:" in tk_reply and "oversold" in tk_reply
+    assert "Next Earnings: in 5 day(s) [EARNINGS RISK]" in tk_reply
+    assert "Verdict: Pullback / Buying Opportunity" in tk_reply
+
+
+
 
 
 

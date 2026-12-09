@@ -16,8 +16,15 @@ from typing import Any
 
 import requests
 
+from analyst import _convert_to_account_currency, _infer_quote_currency
 from config import Settings, configure_logging, load_settings
 from executor import approve_and_execute
+from market_data import (
+    _fetch_chart_http,
+    fetch_symbol_snapshot,
+    fetch_upcoming_earnings_days,
+    t212_to_yahoo_symbol,
+)
 from monitor import run_cycle
 from notifier import build_telegram_inline_keyboard, load_watchlist_name_map
 from storage import Storage
@@ -75,6 +82,210 @@ class TelegramBot:
         except Exception as exc:
             logger.warning("Telegram sendMessage error: %s", exc)
 
+    def _load_watchlist_meta(self) -> tuple[dict[str, dict[str, str]], list[dict[str, str]]]:
+        active_settings = self.settings or load_settings()
+        path = self.watchlist_path or active_settings.watchlist_path
+        if not path or not path.exists():
+            return {}, []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            by_key: dict[str, dict[str, str]] = {}
+            entries: list[dict[str, str]] = []
+            for item in data.get("tickers", []):
+                ys = str(item.get("yahoo_symbol") or "").strip()
+                t212 = str(item.get("t212_ticker") or "").strip()
+                raw_name = str(item.get("name") or "").strip()
+                sector = str(item.get("sector") or "Other").strip()
+                entry = {
+                    "yahoo_symbol": ys,
+                    "t212_ticker": t212,
+                    "name": raw_name or ys or t212,
+                    "sector": sector,
+                }
+                entries.append(entry)
+                if ys:
+                    by_key[ys.upper()] = entry
+                if t212:
+                    by_key[t212.upper()] = entry
+            return by_key, entries
+        except Exception:
+            return {}, []
+
+    def _format_portfolio_report(
+        self,
+        cash: dict[str, Any],
+        positions: list[dict[str, Any]],
+        settings: Settings,
+        gbpusd_rate: float | None = None,
+    ) -> str:
+        ccy = settings.account_currency
+        free = float(cash.get("free", 0.0) or 0.0)
+        invested = float(cash.get("invested", 0.0) or 0.0)
+        ppl_total = float(cash.get("ppl", 0.0) or 0.0)
+        total = float(cash.get("total") or (free + invested) or 0.0)
+
+        meta_map, _ = self._load_watchlist_meta()
+        lines = [
+            f"Portfolio Deep-Dive ({self.env.upper()})",
+            f"Total: {total:.2f} {ccy} | Invested: {invested:.2f} | Free: {free:.2f}",
+            f"Open P&L: {ppl_total:+.2f} {ccy} | Profit Target: +{settings.profit_take_pct:.0f}% | Max Weight: {settings.max_position_weight_pct:.0f}%",
+        ]
+
+        if not positions:
+            lines.append("\nNo open positions.")
+            return "\n".join(lines)
+
+        rows: list[dict[str, Any]] = []
+        for p in positions:
+            ticker = str(p.get("ticker") or "")
+            qty = float(p.get("quantity", 0.0) or 0.0)
+            avg_px = float(p.get("averagePrice", 0.0) or 0.0)
+            cur_px = float(p.get("currentPrice", 0.0) or 0.0)
+            ppl = float(p.get("ppl", 0.0) or 0.0)
+            gain_pct = ((cur_px - avg_px) / avg_px) * 100.0 if avg_px > 0 else 0.0
+
+            ys = t212_to_yahoo_symbol(ticker) if ticker else ""
+            meta = meta_map.get(ticker.upper()) or meta_map.get(ys.upper()) or {}
+            name = meta.get("name") or ys or ticker
+            sector = meta.get("sector") or "Other"
+            label = f"{name} ({ys})" if ys and name != ys else (name or ticker)
+
+            quote_ccy = _infer_quote_currency(None, ticker, ys)
+            cur_acct = _convert_to_account_currency(cur_px, quote_ccy, ccy, gbpusd_rate)
+            est_val = qty * cur_acct
+            weight_pct = (est_val / total) * 100.0 if total > 0 else 0.0
+
+            rows.append(
+                {
+                    "label": label,
+                    "sector": sector,
+                    "qty": qty,
+                    "avg_px": avg_px,
+                    "cur_px": cur_px,
+                    "ppl": ppl,
+                    "gain_pct": gain_pct,
+                    "est_val": est_val,
+                    "weight_pct": weight_pct,
+                }
+            )
+
+        rows.sort(key=lambda r: (-r["weight_pct"], -r["ppl"]))
+        sector_weights: dict[str, float] = {}
+        for r in rows:
+            sector_weights[r["sector"]] = sector_weights.get(r["sector"], 0.0) + r["weight_pct"]
+
+        lines.append("\nHoldings (by weight):")
+        for r in rows:
+            cap_flag = " [>CAP]" if settings.max_position_weight_pct > 0 and r["weight_pct"] > settings.max_position_weight_pct else ""
+            if r["gain_pct"] >= settings.profit_take_pct:
+                target_note = f"Profit target HIT (>= +{settings.profit_take_pct:.0f}%)"
+            elif r["gain_pct"] > 0:
+                to_go = settings.profit_take_pct - r["gain_pct"]
+                target_note = f"+{to_go:.1f}% to +{settings.profit_take_pct:.0f}% target"
+            else:
+                target_note = "Long-term hold (no drawdown sell)"
+
+            lines.append(
+                f"\n- {r['label']} [{r['sector']}]\n"
+                f"  Weight: {r['weight_pct']:.1f}%{cap_flag} (~{r['est_val']:.2f} {ccy}) | Qty: {r['qty']:g}\n"
+                f"  P&L: {r['ppl']:+.2f} {ccy} ({r['gain_pct']:+.1f}%) | {target_note}"
+            )
+
+        lines.append("\nSector Breakdown:")
+        for sec, wt in sorted(sector_weights.items(), key=lambda kv: -kv[1]):
+            lines.append(f"- {sec}: {wt:.1f}%")
+        if total > 0:
+            cash_pct = (free / total) * 100.0
+            lines.append(f"- Cash: {cash_pct:.1f}%")
+
+        return "\n".join(lines)
+
+    def _format_ticker_card(
+        self,
+        snap: dict[str, Any],
+        earnings_days: int | None,
+    ) -> str:
+        ys = str(snap.get("yahoo_symbol") or "")
+        name = str(snap.get("name") or ys)
+        sector = str(snap.get("sector") or "Other")
+        header = f"{name} ({ys})" if name and name != ys else ys
+        price = snap.get("price")
+        ccy = snap.get("currency") or ""
+        chg = snap.get("change_pct")
+        t = snap.get("technicals") or {}
+
+        if price is None:
+            return f"Could not fetch market data for '{ys}'. Check the symbol (e.g. NVDA, BARC.L, SPY)."
+
+        chg_str = f" ({chg:+.2f}% today)" if chg is not None else ""
+        lines = [
+            f"{header} — {sector}",
+            f"Price: {price} {ccy}".strip() + chg_str,
+        ]
+
+        ret_parts = []
+        for label, key in [("5d", "return_5d_pct"), ("20d", "return_20d_pct"), ("1y", "return_1y_pct"), ("5y", "return_5y_pct")]:
+            val = t.get(key)
+            if val is not None:
+                ret_parts.append(f"{label} {val:+.1f}%")
+        if ret_parts:
+            lines.append("Returns: " + " | ".join(ret_parts))
+
+        ema_parts = []
+        for label, key in [("20d", "ema_20"), ("100d", "ema_100"), ("200d", "ema_200")]:
+            val = t.get(key)
+            if val is not None:
+                ema_parts.append(f"{label} {val}")
+        if ema_parts:
+            lines.append("EMAs: " + " | ".join(ema_parts))
+
+        ma_opp = bool(t.get("ma_buy_opp"))
+        lines.append(
+            "MA Signal: BUYING OPPORTUNITY (touching/below 100/200d MA)"
+            if ma_opp
+            else "MA Signal: Above 100/200d MA"
+        )
+
+        stat_parts = []
+        if t.get("rsi_14") is not None:
+            stat_parts.append(f"RSI-14: {t['rsi_14']}")
+        if t.get("volume_ratio_20d") is not None:
+            stat_parts.append(f"Vol: {t['volume_ratio_20d']}x")
+        if t.get("pct_from_52w_high") is not None:
+            stat_parts.append(f"52w High: {t['pct_from_52w_high']:+.1f}%")
+        if stat_parts:
+            lines.append(" | ".join(stat_parts))
+
+        vslrt_state = t.get("vslrt_state")
+        if t.get("vslrt_z") is not None and t.get("vslrt_slope_pct") is not None:
+            lines.append(f"VSLRT: slope {t['vslrt_slope_pct']:+.2f}% | z={t['vslrt_z']:+.2f} ({vslrt_state or 'neutral'})")
+
+        if earnings_days is not None:
+            warn = " [EARNINGS RISK]" if earnings_days <= 7 else ""
+            lines.append(f"Next Earnings: in {earnings_days} day(s){warn}")
+        else:
+            lines.append("Next Earnings: None within 30d")
+
+        # Quick technical verdict
+        rsi = t.get("rsi_14")
+        if ma_opp or vslrt_state == "oversold" or (rsi is not None and float(rsi) <= 35.0):
+            verdict = "Pullback / Buying Opportunity"
+        elif vslrt_state == "overbought" or (rsi is not None and float(rsi) >= 68.0):
+            verdict = "Extended / Overbought — wait for pullback or consider trim if in profit"
+        else:
+            verdict = "Neutral / Hold"
+        lines.append(f"\nVerdict: {verdict}")
+
+        news = snap.get("news") or []
+        if news:
+            lines.append("\nLatest Headlines:")
+            for item in news[:2]:
+                title = str(item.get("title") or "").strip()
+                if title:
+                    lines.append(f"- {title[:110]}")
+
+        return "\n".join(lines)
+
     def _handle_command(self, text: str) -> str:
         parts = text.strip().split()
         if not parts:
@@ -89,6 +300,8 @@ class TelegramBot:
                 "/list - Show PENDING trade proposals\n"
                 "/approve <id> - Approve & submit a PENDING proposal\n"
                 "/reject <id> - Reject a PENDING proposal\n"
+                "/portfolio - Deep-dive holdings, weights, sectors & profit targets\n"
+                "/ticker <SYM> - On-demand technical card (EMAs, VSLRT, RSI, earnings)\n"
                 "/rescan - Rescan T212 cash pot, positions & market watchlist\n"
                 "/cash - Check latest T212 cash pot & open positions\n"
                 "/status - Show recent proposals summary\n"
@@ -117,6 +330,67 @@ class TelegramBot:
             except Exception as exc:
                 logger.exception("Error refreshing T212 cash pot.")
                 return f"Failed to refresh T212 cash pot: {exc}"
+
+        if cmd in {"/portfolio", "/holdings"}:
+            try:
+                cash = self.client.get_account_cash()
+                positions = self.client.get_positions()
+                self.storage.save_portfolio_snapshot(self.env, cash, positions)
+                active_settings = self.settings or load_settings()
+                gbpusd_rate: float | None = None
+                try:
+                    fx_px, *_ = _fetch_chart_http("GBPUSD=X", range_str="5d")
+                    if fx_px and fx_px > 0:
+                        gbpusd_rate = float(fx_px)
+                except Exception:
+                    gbpusd_rate = None
+                return self._format_portfolio_report(
+                    cash=cash,
+                    positions=positions,
+                    settings=active_settings,
+                    gbpusd_rate=gbpusd_rate,
+                )
+            except Exception as exc:
+                logger.exception("Error building /portfolio report.")
+                return f"Failed to fetch portfolio: {exc}"
+
+        if cmd in {"/ticker", "/stock"}:
+            if len(parts) < 2:
+                return "Usage: /ticker <SYMBOL> (e.g. /ticker NVDA or /ticker BARC.L)"
+            query = " ".join(parts[1:]).strip()
+            q_upper = query.upper()
+            meta_map, entries = self._load_watchlist_meta()
+            matched = meta_map.get(q_upper)
+            if not matched:
+                # Match by partial company name in watchlist
+                q_low = query.lower()
+                for entry in entries:
+                    if q_low in entry["name"].lower():
+                        matched = entry
+                        break
+            if matched:
+                yahoo_sym = matched["yahoo_symbol"] or t212_to_yahoo_symbol(matched["t212_ticker"])
+                t212_sym = matched["t212_ticker"] or None
+                name = matched["name"]
+                sector = matched["sector"]
+            else:
+                yahoo_sym = t212_to_yahoo_symbol(q_upper) if "_" in q_upper else q_upper
+                t212_sym = q_upper if "_" in q_upper else None
+                name = None
+                sector = None
+
+            try:
+                snap = fetch_symbol_snapshot(
+                    yahoo_symbol=yahoo_sym,
+                    t212_ticker=t212_sym,
+                    name=name,
+                    sector=sector,
+                )
+                earnings_days = fetch_upcoming_earnings_days(yahoo_sym, window_days=30)
+                return self._format_ticker_card(snap, earnings_days)
+            except Exception as exc:
+                logger.exception("Error fetching /ticker %s.", query)
+                return f"Failed to fetch ticker '{query}': {exc}"
 
         if cmd in {"/rescan", "/scan"}:
             self.send_text("Rescanning Trading 212 cash pot, positions, and market watchlist...")
