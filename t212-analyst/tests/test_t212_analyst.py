@@ -1043,6 +1043,136 @@ def test_telegram_portfolio_and_ticker_commands(tmp_path: Path, monkeypatch) -> 
     assert "Verdict: Pullback / Buying Opportunity" in tk_reply
 
 
+def test_fundamentals_and_correlation_in_prompt_and_ticker(tmp_path: Path, monkeypatch) -> None:
+    from analyst import _build_llm_prompt
+    from market_data import compute_high_correlations, compute_return_correlation
+
+    # Identical return trajectory -> correlation 1.0
+    closes_a = [100.0 * (1.01 ** i) * (1.0 + (0.02 if i % 2 == 0 else -0.015)) for i in range(40)]
+    closes_b = [200.0 * (1.01 ** i) * (1.0 + (0.02 if i % 2 == 0 else -0.015)) for i in range(40)]
+    r = compute_return_correlation(closes_a, closes_b)
+    assert r is not None and r >= 0.95
+
+    hi = compute_high_correlations(
+        ["AMD"], ["NVDA"], closes_by_symbol={"AMD": closes_a, "NVDA": closes_b}, threshold=0.80
+    )
+    assert "AMD" in hi and hi["AMD"][0][0] == "NVDA"
+
+    settings = _make_settings(tmp_path)
+    snaps = [
+        {
+            "yahoo_symbol": "NVDA",
+            "t212_ticker": "NVDA_US_EQ",
+            "price": 130.0,
+            "change_pct": 1.0,
+            "recent_closes": closes_b,
+            "fundamentals": {"forward_pe": 32.5, "rev_growth_pct": 45.0, "profit_margin_pct": 55.0, "debt_to_equity": 18.0},
+        },
+        {
+            "yahoo_symbol": "AMD",
+            "t212_ticker": "AMD_US_EQ",
+            "price": 150.0,
+            "change_pct": 1.2,
+            "recent_closes": closes_a,
+            "fundamentals": {"forward_pe": 28.0, "rev_growth_pct": 15.0, "profit_margin_pct": 12.0, "debt_to_equity": 8.0},
+        },
+    ]
+    prompt = _build_llm_prompt(
+        positions=[{"ticker": "NVDA_US_EQ", "quantity": 1.0, "averagePrice": 100.0, "currentPrice": 130.0, "ppl": 30.0}],
+        cash_data={"free": 200.0, "invested": 130.0, "total": 330.0},
+        market_snapshots=snaps,
+        trigger_reason="Test",
+        settings=settings,
+    )
+    assert '"fund":"PE:28.0,Rev:+15%,Mgn:12%,DE:8"' in prompt
+    assert '"hiCorr":["NVDA:' in prompt
+
+
+def test_benchmark_vs_spy_and_signal_attribution_stats_command(tmp_path: Path, monkeypatch) -> None:
+    import telegram_bot
+    from analyst import compute_benchmark_comparison, compute_signal_attribution
+    from storage import Storage
+    from unittest.mock import MagicMock
+
+    storage = Storage(tmp_path / "stats.db")
+    # Day 1: total 1000, ppl 0, SPY 500
+    # Day 8: deposited +500 AND made +100 profit -> total 1600, ppl +100, SPY 510 (+2.0%)
+    # Modified Dietz base = 1000 + 0.5 * 500 = 1250 -> portfolio return = 100 / 1250 = +8.0%, alpha = +6.0%
+    storage.save_benchmark_snapshot(
+        "demo", {"free": 200.0, "invested": 800.0, "total": 1000.0, "ppl": 0.0}, spy_price=500.0, snapshot_date="2026-12-01"
+    )
+    storage.save_benchmark_snapshot(
+        "demo", {"free": 700.0, "invested": 900.0, "total": 1600.0, "ppl": 100.0}, spy_price=510.0, snapshot_date="2026-12-08"
+    )
+    hist = storage.get_benchmark_history(days=35)
+    b7 = compute_benchmark_comparison(hist, days=7)
+    assert b7 is not None
+    assert b7["portfolio_ret_pct"] == pytest.approx(8.0, abs=0.05)
+    assert b7["spy_ret_pct"] == pytest.approx(2.0, abs=0.05)
+    assert b7["alpha_pct"] == pytest.approx(6.0, abs=0.05)
+
+    # Save 2 BUY proposals with entry_price & signal_tags: 1 EXECUTED winner, 1 REJECTED loser
+    _, pids = storage.save_briefing_and_proposals(
+        trigger_reason="Test",
+        summary_markdown="Test",
+        raw_payload={"trade_ideas": []},
+        ideas=[
+            {
+                "action": "BUY",
+                "t212_ticker": "MSFT_US_EQ",
+                "yahoo_symbol": "MSFT",
+                "order_type": "MARKET",
+                "quantity": 0.5,
+                "reasoning": "MA dip",
+                "entry_price": 400.0,
+                "signal_tags": "maBuyOpp,compounder",
+            },
+            {
+                "action": "BUY",
+                "t212_ticker": "INTC_US_EQ",
+                "yahoo_symbol": "INTC",
+                "order_type": "MARKET",
+                "quantity": 2.0,
+                "reasoning": "Oversold",
+                "entry_price": 30.0,
+                "signal_tags": "vslrt_oversold",
+            },
+        ],
+    )
+    storage.mark_proposal_result(pids[0], "EXECUTED", t212_order_id="ord-1")
+    storage.reject_proposal(pids[1])
+
+    props = storage.get_proposal_history(days=90)
+    stats = compute_signal_attribution(props, {"MSFT": 440.0, "INTC": 27.0})
+    assert stats["executed"]["count"] == 1
+    assert stats["executed"]["win_rate_pct"] == 100.0
+    assert stats["executed"]["avg_ret_pct"] == pytest.approx(10.0, abs=0.01)
+    assert stats["skipped"]["count"] == 1
+    assert stats["skipped"]["avg_ret_pct"] == pytest.approx(-10.0, abs=0.01)
+    assert stats["by_signal"]["maBuyOpp"]["win_rate_pct"] == 100.0
+
+    # Test /stats Telegram command end-to-end
+    monkeypatch.setattr(
+        telegram_bot,
+        "_fetch_chart_http",
+        lambda sym, range_str="5d": (440.0 if sym == "MSFT" else 27.0, 0.0, 0.0, None, {}, "USD"),
+    )
+    bot = telegram_bot.TelegramBot(
+        bot_token="tok",
+        allowed_chat_id="12345",
+        storage=storage,
+        client=MagicMock(),
+        env="demo",
+        settings=_make_settings(tmp_path),
+    )
+    reply = bot._handle_command("/stats")
+    assert "Performance & Signal Stats (DEMO)" in reply
+    assert "Portfolio +8.00% | SPY +2.00% | Alpha +6.00%" in reply
+    assert "Executed BUYs (1): 100% wins | avg +10.00%" in reply
+    assert "maBuyOpp (1): 100% wins" in reply
+
+
+
 
 
 

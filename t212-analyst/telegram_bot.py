@@ -16,13 +16,22 @@ from typing import Any
 
 import requests
 
-from analyst import _convert_to_account_currency, _infer_quote_currency
+from analyst import (
+    _convert_to_account_currency,
+    _infer_quote_currency,
+    compute_benchmark_comparison,
+    compute_signal_attribution,
+)
 from config import Settings, configure_logging, load_settings
 from executor import approve_and_execute
 from market_data import (
     _fetch_chart_http,
+    _fetch_chart_raw,
+    compute_return_correlation,
+    fetch_fundamentals,
     fetch_symbol_snapshot,
     fetch_upcoming_earnings_days,
+    get_cached_closes,
     t212_to_yahoo_symbol,
 )
 from monitor import run_cycle
@@ -117,6 +126,8 @@ class TelegramBot:
         positions: list[dict[str, Any]],
         settings: Settings,
         gbpusd_rate: float | None = None,
+        high_corr_pairs: list[tuple[str, str, float]] | None = None,
+        benchmark_7d: dict[str, Any] | None = None,
     ) -> str:
         ccy = settings.account_currency
         free = float(cash.get("free", 0.0) or 0.0)
@@ -130,6 +141,13 @@ class TelegramBot:
             f"Total: {total:.2f} {ccy} | Invested: {invested:.2f} | Free: {free:.2f}",
             f"Open P&L: {ppl_total:+.2f} {ccy} | Profit Target: +{settings.profit_take_pct:.0f}% | Max Weight: {settings.max_position_weight_pct:.0f}%",
         ]
+        if benchmark_7d:
+            s7 = (
+                f" | SPY {benchmark_7d['spy_ret_pct']:+.2f}% (Alpha {benchmark_7d['alpha_pct']:+.2f}%)"
+                if benchmark_7d.get("spy_ret_pct") is not None
+                else ""
+            )
+            lines.append(f"7d Return: {benchmark_7d['portfolio_ret_pct']:+.2f}%{s7}")
 
         if not positions:
             lines.append("\nNo open positions.")
@@ -198,12 +216,18 @@ class TelegramBot:
             cash_pct = (free / total) * 100.0
             lines.append(f"- Cash: {cash_pct:.1f}%")
 
+        if high_corr_pairs:
+            lines.append("\nHigh Correlation Overlap (>=0.80):")
+            for sym_a, sym_b, corr in high_corr_pairs[:5]:
+                lines.append(f"- {sym_a} <-> {sym_b}: {corr:.2f} (move together)")
+
         return "\n".join(lines)
 
     def _format_ticker_card(
         self,
         snap: dict[str, Any],
         earnings_days: int | None,
+        fundamentals: dict[str, Any] | None = None,
     ) -> str:
         ys = str(snap.get("yahoo_symbol") or "")
         name = str(snap.get("name") or ys)
@@ -260,6 +284,22 @@ class TelegramBot:
         if t.get("vslrt_z") is not None and t.get("vslrt_slope_pct") is not None:
             lines.append(f"VSLRT: slope {t['vslrt_slope_pct']:+.2f}% | z={t['vslrt_z']:+.2f} ({vslrt_state or 'neutral'})")
 
+        fund = fundamentals or {}
+        if fund:
+            f_parts = []
+            if fund.get("forward_pe") is not None:
+                f_parts.append(f"Fwd P/E {fund['forward_pe']}")
+            if fund.get("rev_growth_pct") is not None:
+                f_parts.append(f"Rev {fund['rev_growth_pct']:+.1f}%")
+            if fund.get("profit_margin_pct") is not None:
+                f_parts.append(f"Margin {fund['profit_margin_pct']:.1f}%")
+            if fund.get("debt_to_equity") is not None:
+                f_parts.append(f"D/E {fund['debt_to_equity']:.0f}")
+            if fund.get("dividend_yield_pct") is not None:
+                f_parts.append(f"Div {fund['dividend_yield_pct']:.2f}%")
+            if f_parts:
+                lines.append("Fundamentals: " + " | ".join(f_parts))
+
         if earnings_days is not None:
             warn = " [EARNINGS RISK]" if earnings_days <= 7 else ""
             lines.append(f"Next Earnings: in {earnings_days} day(s){warn}")
@@ -286,6 +326,83 @@ class TelegramBot:
 
         return "\n".join(lines)
 
+    def _compute_held_correlations(
+        self,
+        positions: list[dict[str, Any]],
+        threshold: float = 0.80,
+    ) -> list[tuple[str, str, float]]:
+        syms = list(
+            dict.fromkeys(
+                t212_to_yahoo_symbol(str(p.get("ticker") or ""))
+                for p in positions
+                if p.get("ticker")
+            )
+        )[:12]
+        if len(syms) < 2:
+            return []
+        closes_map: dict[str, list[float]] = {}
+        for s in syms:
+            c = get_cached_closes(s)
+            if len(c) < 16:
+                try:
+                    c, _, _ = _fetch_chart_raw(s, "3mo")
+                except Exception:
+                    c = []
+            if len(c) >= 16:
+                closes_map[s] = c
+        pairs: list[tuple[str, str, float]] = []
+        valid_syms = list(closes_map.keys())
+        for i in range(len(valid_syms)):
+            for j in range(i + 1, len(valid_syms)):
+                r = compute_return_correlation(closes_map[valid_syms[i]], closes_map[valid_syms[j]])
+                if r is not None and r >= threshold:
+                    pairs.append((valid_syms[i], valid_syms[j], r))
+        pairs.sort(key=lambda item: -item[2])
+        return pairs
+
+    def _format_stats_report(
+        self,
+        bench_7d: dict[str, Any] | None,
+        bench_30d: dict[str, Any] | None,
+        signal_stats: dict[str, Any],
+    ) -> str:
+        lines = [f"Performance & Signal Stats ({self.env.upper()})"]
+
+        lines.append("\nPortfolio vs S&P 500 (SPY):")
+        if bench_7d:
+            s7 = f" | SPY {bench_7d['spy_ret_pct']:+.2f}% | Alpha {bench_7d['alpha_pct']:+.2f}%" if bench_7d.get("spy_ret_pct") is not None else ""
+            lines.append(f"- 7d ({bench_7d['start_date']}..{bench_7d['end_date']}): Portfolio {bench_7d['portfolio_ret_pct']:+.2f}%{s7}")
+        if bench_30d:
+            s30 = f" | SPY {bench_30d['spy_ret_pct']:+.2f}% | Alpha {bench_30d['alpha_pct']:+.2f}%" if bench_30d.get("spy_ret_pct") is not None else ""
+            lines.append(f"- 30d ({bench_30d['start_date']}..{bench_30d['end_date']}): Portfolio {bench_30d['portfolio_ret_pct']:+.2f}%{s30}")
+        if not bench_7d and not bench_30d:
+            lines.append("- Collecting daily snapshots (needs at least 2 days of runs).")
+
+        lines.append("\nBUY Proposal Hit-Rate (Last 90d):")
+        ex = signal_stats.get("executed") or {}
+        sk = signal_stats.get("skipped") or {}
+        if ex.get("count", 0) > 0:
+            lines.append(
+                f"- Executed BUYs ({ex['count']}): {ex['win_rate_pct']:.0f}% wins | avg {ex['avg_ret_pct']:+.2f}%"
+            )
+        else:
+            lines.append("- Executed BUYs: No tracked fills with entry price yet.")
+        if sk.get("count", 0) > 0:
+            lines.append(
+                f"- Skipped/Rejected BUYs ({sk['count']}): {sk['win_rate_pct']:.0f}% would-be wins | avg {sk['avg_ret_pct']:+.2f}%"
+            )
+
+        by_sig = signal_stats.get("by_signal") or {}
+        if by_sig:
+            lines.append("\nSignal Attribution:")
+            for tag, s in by_sig.items():
+                if s.get("count", 0) > 0:
+                    lines.append(
+                        f"- {tag} ({s['count']}): {s['win_rate_pct']:.0f}% wins | avg {s['avg_ret_pct']:+.2f}%"
+                    )
+
+        return "\n".join(lines)
+
     def _handle_command(self, text: str) -> str:
         parts = text.strip().split()
         if not parts:
@@ -300,8 +417,9 @@ class TelegramBot:
                 "/list - Show PENDING trade proposals\n"
                 "/approve <id> - Approve & submit a PENDING proposal\n"
                 "/reject <id> - Reject a PENDING proposal\n"
-                "/portfolio - Deep-dive holdings, weights, sectors & profit targets\n"
-                "/ticker <SYM> - On-demand technical card (EMAs, VSLRT, RSI, earnings)\n"
+                "/portfolio - Deep-dive holdings, weights, sectors, correlation & profit targets\n"
+                "/ticker <SYM> - On-demand technical + fundamentals card\n"
+                "/stats - Portfolio vs SPY benchmark & signal hit-rate attribution\n"
                 "/rescan - Rescan T212 cash pot, positions & market watchlist\n"
                 "/cash - Check latest T212 cash pot & open positions\n"
                 "/status - Show recent proposals summary\n"
@@ -344,15 +462,50 @@ class TelegramBot:
                         gbpusd_rate = float(fx_px)
                 except Exception:
                     gbpusd_rate = None
+                high_corr_pairs = self._compute_held_correlations(positions, threshold=0.80)
+                bench_7d = compute_benchmark_comparison(
+                    self.storage.get_benchmark_history(days=14), days=7
+                )
                 return self._format_portfolio_report(
                     cash=cash,
                     positions=positions,
                     settings=active_settings,
                     gbpusd_rate=gbpusd_rate,
+                    high_corr_pairs=high_corr_pairs,
+                    benchmark_7d=bench_7d,
                 )
             except Exception as exc:
                 logger.exception("Error building /portfolio report.")
                 return f"Failed to fetch portfolio: {exc}"
+
+        if cmd == "/stats":
+            try:
+                bench_hist = self.storage.get_benchmark_history(days=35)
+                bench_7d = compute_benchmark_comparison(bench_hist, days=7)
+                bench_30d = compute_benchmark_comparison(bench_hist, days=30)
+                proposals = self.storage.get_proposal_history(days=90)
+                cur_prices: dict[str, float] = {}
+                syms = list(
+                    dict.fromkeys(
+                        str(p.get("yahoo_symbol") or t212_to_yahoo_symbol(str(p.get("t212_ticker") or "")))
+                        for p in proposals
+                        if p.get("yahoo_symbol") or p.get("t212_ticker")
+                    )
+                )
+                for sym in syms[:25]:
+                    if not sym:
+                        continue
+                    try:
+                        px, *_ = _fetch_chart_http(sym, range_str="5d")
+                        if px and px > 0:
+                            cur_prices[sym] = float(px)
+                    except Exception:
+                        pass
+                sig_stats = compute_signal_attribution(proposals, cur_prices)
+                return self._format_stats_report(bench_7d, bench_30d, sig_stats)
+            except Exception as exc:
+                logger.exception("Error building /stats report.")
+                return f"Failed to build stats: {exc}"
 
         if cmd in {"/ticker", "/stock"}:
             if len(parts) < 2:
@@ -387,7 +540,8 @@ class TelegramBot:
                     sector=sector,
                 )
                 earnings_days = fetch_upcoming_earnings_days(yahoo_sym, window_days=30)
-                return self._format_ticker_card(snap, earnings_days)
+                fundamentals = fetch_fundamentals(yahoo_sym)
+                return self._format_ticker_card(snap, earnings_days, fundamentals=fundamentals)
             except Exception as exc:
                 logger.exception("Error fetching /ticker %s.", query)
                 return f"Failed to fetch ticker '{query}': {exc}"
