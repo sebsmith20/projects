@@ -1,0 +1,89 @@
+name: Test & Deploy t212-analyst to Oracle VM
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "t212-analyst/**"
+      - ".github/workflows/deploy-t212-analyst.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "t212-analyst/**"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-t212-analyst
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: t212-analyst
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Run unit tests
+        run: pytest -v
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy to Oracle VM via rsync + SSH
+        env:
+          ORACLE_VM_HOST: ${{ secrets.ORACLE_VM_HOST }}
+          ORACLE_VM_USER: ${{ secrets.ORACLE_VM_USER }}
+          ORACLE_VM_SSH_KEY: ${{ secrets.ORACLE_VM_SSH_KEY }}
+          ORACLE_VM_PORT: ${{ secrets.ORACLE_VM_PORT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ORACLE_VM_HOST}" ] || [ -z "${ORACLE_VM_USER}" ] || [ -z "${ORACLE_VM_SSH_KEY}" ]; then
+            echo "::notice::Skipping Oracle VM deploy: set ORACLE_VM_HOST, ORACLE_VM_USER, and ORACLE_VM_SSH_KEY in GitHub Repo Secrets."
+            exit 0
+          fi
+
+          PORT="${ORACLE_VM_PORT:-22}"
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$ORACLE_VM_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          SSH_OPTS="-i ${KEY_FILE} -p ${PORT} -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15"
+
+          echo "Syncing t212-analyst/ to ${ORACLE_VM_USER}@${ORACLE_VM_HOST}:/opt/t212-analyst/..."
+          rsync -avz \
+            --exclude='.env' \
+            --exclude='.venv' \
+            --exclude='data' \
+            --exclude='__pycache__' \
+            --exclude='.pytest_cache' \
+            -e "ssh ${SSH_OPTS}" \
+            t212-analyst/ "${ORACLE_VM_USER}@${ORACLE_VM_HOST}:/opt/t212-analyst/"
+
+          echo "Installing deps, running pytest, and restarting services on Oracle VM..."
+          ssh ${SSH_OPTS} "${ORACLE_VM_USER}@${ORACLE_VM_HOST}" bash -s <<'REMOTE'
+            set -euo pipefail
+            cd /opt/t212-analyst
+            .venv/bin/pip install -q -r requirements.txt
+            .venv/bin/pytest
+            sudo -n systemctl restart t212-monitor t212-telegram-bot
+            sudo -n systemctl is-active t212-monitor t212-telegram-bot
+          REMOTE
