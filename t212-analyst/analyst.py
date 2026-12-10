@@ -116,7 +116,7 @@ def evaluate_trigger(
                 if (local_now.hour, local_now.minute) >= (sh, sm):
                     slot_tag = f"[slot {slot}]"
                     if not any(slot_tag in t for t in todays_triggers):
-                        reasons.append(f"Scheduled briefing {slot_tag} ({today_str})")
+                        reasons.insert(0, f"Scheduled briefing {slot_tag} ({today_str})")
                     break
         else:
             past_daily_time = (local_now.hour, local_now.minute) >= (
@@ -124,7 +124,7 @@ def evaluate_trigger(
                 settings.daily_summary_minute,
             )
             if past_daily_time and last_briefing_date != today_str:
-                reasons.append(f"Daily summary schedule ({today_str})")
+                reasons.insert(0, f"Daily summary schedule ({today_str})")
 
     if not reasons:
         return None
@@ -680,6 +680,19 @@ def _build_llm_prompt(
         for p in (todays_proposals or [])[-6:]
     ]
 
+    profit_pct = settings.profit_take_pct if settings else 20.0
+    pos_limit = 15 if compact else 25
+
+    def _pos_priority(p: dict[str, Any]) -> tuple[int, float]:
+        avg_px = float(p.get("averagePrice", 0) or 0)
+        cur_px = float(p.get("currentPrice", 0) or 0)
+        gain_pct = ((cur_px - avg_px) / avg_px) * 100.0 if avg_px > 0 else 0.0
+        at_target = 1 if gain_pct >= profit_pct else 0
+        weight_proxy = abs(float(p.get("quantity", 0) or 0) * cur_px) + abs(float(p.get("ppl", 0) or 0))
+        return (at_target, weight_proxy)
+
+    selected_positions = sorted(positions, key=_pos_priority, reverse=True)[:pos_limit]
+
     context: dict[str, Any] = {
         "trigger": trigger_reason,
         "macro": macro_context or {},
@@ -692,6 +705,7 @@ def _build_llm_prompt(
             "ppl": cash_data.get("ppl"),
             "total": cash_data.get("total"),
         },
+        "positions_total": len(positions),
         "positions": [
             {
                 "ticker": p.get("ticker"),
@@ -700,7 +714,7 @@ def _build_llm_prompt(
                 "curPx": p.get("currentPrice"),
                 "ppl": p.get("ppl"),
             }
-            for p in positions
+            for p in selected_positions
         ],
         "todays_prior_proposals": compact_prior,
         "focus_tickers": detailed_market,
@@ -890,6 +904,39 @@ def _fallback_rule_based_analysis(
     }
 
 
+def _build_llm_candidates(settings: Settings) -> list[tuple[str, str, str]]:
+    """Build ordered list of (base_url, api_key, model) candidates for automatic failover."""
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(url: str, key: str, model: str) -> None:
+        u = url.rstrip("/")
+        m = model.strip()
+        k = key.strip()
+        if not u or not m or not k:
+            return
+        sig = (u, m)
+        if sig not in seen:
+            seen.add(sig)
+            candidates.append((u, k, m))
+
+    _add(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+
+    if settings.llm_fallback_model:
+        _add(
+            settings.llm_fallback_base_url or settings.llm_base_url,
+            settings.llm_fallback_api_key or settings.llm_api_key,
+            settings.llm_fallback_model,
+        )
+
+    # Built-in Google AI Studio same-key failover when a Gemini model returns 503 high demand / 429
+    if "generativelanguage.googleapis.com" in (settings.llm_base_url or "").lower():
+        for backup_model in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"):
+            _add(settings.llm_base_url, settings.llm_api_key, backup_model)
+
+    return candidates
+
+
 def generate_briefing(
     settings: Settings,
     positions: list[dict[str, Any]],
@@ -899,14 +946,13 @@ def generate_briefing(
     macro_context: dict[str, Any] | None = None,
     todays_proposals: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Run LLM (or deterministic fallback) and return (markdown, raw_dict)."""
+    """Run LLM (with automatic model/provider failover, or deterministic fallback) and return (markdown, raw_dict)."""
     name_map = _build_name_map(market_snapshots)
     if not settings.llm_api_key:
         logger.info("LLM_API_KEY not set; using deterministic fallback briefing.")
         raw = _fallback_rule_based_analysis(positions, cash_data, market_snapshots, trigger_reason)
         return _format_briefing_markdown(raw, name_map), raw
 
-    base_url = settings.llm_base_url.rstrip("/")
     prompt = _build_llm_prompt(
         positions,
         cash_data,
@@ -916,82 +962,108 @@ def generate_briefing(
         todays_proposals=todays_proposals,
         settings=settings,
     )
-
+    compact_prompt: str | None = None
+    candidates = _build_llm_candidates(settings)
     last_error = ""
-    used_compact = False
-    is_gemini4 = "gemini-4" in (settings.llm_model or "").lower()
-    for attempt in range(1, 4):
-        try:
-            body: dict[str, Any] = {
-                "model": settings.llm_model,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": "You are a concise, risk-aware equity analyst."},
-                    {"role": "user", "content": prompt},
-                ],
-            }
-            if is_gemini4:
-                body["reasoning_effort"] = "low"
-            else:
-                body["temperature"] = 0.0
-            resp = requests.post(
-                f"{base_url}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {settings.llm_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=body,
-                timeout=150,
+
+    for cand_idx, (base_url, api_key, model_name) in enumerate(candidates):
+        used_compact = False
+        active_prompt = prompt
+        is_gemini_thinking = (
+            "gemini-4" in model_name.lower() or "gemini-3" in model_name.lower()
+        )
+        max_attempts = 2 if len(candidates) > 1 else 3
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                body: dict[str, Any] = {
+                    "model": model_name,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": "You are a concise, risk-aware equity analyst."},
+                        {"role": "user", "content": active_prompt},
+                    ],
+                }
+                if is_gemini_thinking:
+                    body["reasoning_effort"] = "low"
+                else:
+                    body["temperature"] = 0.0
+                resp = requests.post(
+                    f"{base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=150,
+                )
+                if resp.ok:
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"] or "{}"
+                    raw = json.loads(content)
+                    if cand_idx > 0:
+                        logger.info("Briefing generated via fallback LLM model: %s", model_name)
+                    raw = _apply_dynamic_buy_sizing(
+                        raw=raw,
+                        cash_data=cash_data,
+                        market_snapshots=market_snapshots,
+                        settings=settings,
+                        macro_context=macro_context,
+                        todays_proposals=todays_proposals,
+                        positions=positions,
+                    )
+                    return _format_briefing_markdown(raw, name_map), raw
+
+                last_error = f"{model_name} HTTP {resp.status_code}: {resp.text[:160]}"
+                if resp.status_code == 413 and not used_compact:
+                    logger.warning(
+                        "LLM %s returned HTTP 413 (request too large); retrying with compact prompt.",
+                        model_name,
+                    )
+                    used_compact = True
+                    if compact_prompt is None:
+                        compact_prompt = _build_llm_prompt(
+                            positions,
+                            cash_data,
+                            market_snapshots,
+                            trigger_reason,
+                            macro_context=macro_context,
+                            todays_proposals=todays_proposals,
+                            settings=settings,
+                            compact=True,
+                        )
+                    active_prompt = compact_prompt
+                    continue
+                if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_attempts:
+                    wait_sec = attempt * 3
+                    logger.warning(
+                        "LLM %s transient error (%s) attempt %d/%d; retrying in %ds.",
+                        model_name,
+                        resp.status_code,
+                        attempt,
+                        max_attempts,
+                        wait_sec,
+                    )
+                    time.sleep(wait_sec)
+                    continue
+                break
+            except requests.RequestException as exc:
+                last_error = f"{model_name}: {exc}"
+                if attempt < max_attempts:
+                    time.sleep(attempt * 3)
+                    continue
+                break
+
+        if cand_idx + 1 < len(candidates):
+            next_model = candidates[cand_idx + 1][2]
+            logger.warning(
+                "LLM %s failed (%s); failing over to %s.",
+                model_name,
+                last_error[:120],
+                next_model,
             )
-            if resp.ok:
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"] or "{}"
-                raw = json.loads(content)
-                raw = _apply_dynamic_buy_sizing(
-                    raw=raw,
-                    cash_data=cash_data,
-                    market_snapshots=market_snapshots,
-                    settings=settings,
-                    macro_context=macro_context,
-                    todays_proposals=todays_proposals,
-                    positions=positions,
-                )
-                return _format_briefing_markdown(raw, name_map), raw
 
-            last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            if resp.status_code == 413 and not used_compact:
-                logger.warning("LLM returned HTTP 413 (request too large); retrying with compact prompt.")
-                used_compact = True
-                prompt = _build_llm_prompt(
-                    positions,
-                    cash_data,
-                    market_snapshots,
-                    trigger_reason,
-                    macro_context=macro_context,
-                    todays_proposals=todays_proposals,
-                    settings=settings,
-                    compact=True,
-                )
-                continue
-            if resp.status_code in {429, 500, 502, 503, 504} and attempt < 3:
-                wait_sec = attempt * 3
-                logger.warning(
-                    "LLM transient error (%s) on attempt %d/3; retrying in %ds.",
-                    resp.status_code,
-                    attempt,
-                    wait_sec,
-                )
-                time.sleep(wait_sec)
-                continue
-            break
-        except requests.RequestException as exc:
-            last_error = str(exc)
-            if attempt < 3:
-                time.sleep(attempt * 3)
-                continue
-            break
-
-    logger.error("LLM unavailable after retries (%s); using fallback briefing.", last_error)
+    logger.error("All LLM candidates unavailable (%s); using fallback briefing.", last_error)
     raw = _fallback_rule_based_analysis(positions, cash_data, market_snapshots, trigger_reason)
     cleaned_flags = [
         f for f in raw.get("risk_flags", []) if "LLM_API_KEY not set" not in f

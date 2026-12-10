@@ -11,12 +11,14 @@ import logging
 import signal
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import requests
 
 from analyst import (
+    _build_llm_candidates,
     _convert_to_account_currency,
     _infer_quote_currency,
     compute_benchmark_comparison,
@@ -420,11 +422,39 @@ class TelegramBot:
                 "/portfolio - Deep-dive holdings, weights, sectors, correlation & profit targets\n"
                 "/ticker <SYM> - On-demand technical + fundamentals card\n"
                 "/stats - Portfolio vs SPY benchmark & signal hit-rate attribution\n"
+                "/health - Check monitor heartbeat, last alert & active LLM failover chain\n"
                 "/rescan - Rescan T212 cash pot, positions & market watchlist\n"
                 "/cash - Check latest T212 cash pot & open positions\n"
                 "/status - Show recent proposals summary\n"
                 "/help - Show this help message"
             )
+
+        if cmd == "/health":
+            active_settings = self.settings or load_settings()
+            last_snap = self.storage.get_last_portfolio_snapshot_time()
+            last_brief = self.storage.get_last_briefing()
+            today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            todays_triggers = self.storage.get_todays_briefing_triggers(today_utc)
+            pending = self.storage.list_proposals(status="PENDING", limit=50)
+            cands = _build_llm_candidates(active_settings)
+            chain_str = " -> ".join(m for _, _, m in cands) if cands else "None (fallback only)"
+            slots_str = ",".join(active_settings.scheduled_briefing_times) or "None"
+            lines = [
+                f"Bot Health ({self.env.upper()})",
+                f"- Last Monitor Poll (UTC): {last_snap or 'Never'}",
+                f"- Last Briefing (UTC): {last_brief['timestamp'] if last_brief else 'Never'}",
+            ]
+            if last_brief:
+                lines.append(f"- Last Trigger: {str(last_brief.get('trigger_reason') or '')[:120]}")
+            lines.extend(
+                [
+                    f"- Today's Briefings ({today_utc}): {len(todays_triggers)}",
+                    f"- Pending Proposals: {len(pending)}",
+                    f"- Schedule ({active_settings.market_timezone}): slots={slots_str} | market_hours_only={active_settings.market_hours_only} | daily_only={active_settings.daily_summary_only}",
+                    f"- LLM Chain: {chain_str}",
+                ]
+            )
+            return "\n".join(lines)
 
         if cmd == "/cash":
             try:

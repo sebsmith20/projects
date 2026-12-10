@@ -227,6 +227,20 @@ class Storage:
                 return None
             return str(row["timestamp"])[:10]
 
+    def get_last_briefing(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, timestamp, trigger_reason FROM briefings ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_last_portfolio_snapshot_time(self) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT timestamp FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return str(row["timestamp"]) if row else None
+
     def get_todays_briefing_triggers(self, date_prefix: str) -> list[str]:
         with self._connect() as conn:
             rows = conn.execute(

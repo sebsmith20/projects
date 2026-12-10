@@ -57,6 +57,9 @@ class Settings:
     event_trigger_cooldown_minutes: int = 180
     profit_take_pct: float = 20.0
     max_position_weight_pct: float = 20.0
+    llm_fallback_model: str = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: str = ""
 
     @property
     def t212_base_url(self) -> str:
@@ -115,6 +118,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
         event_trigger_cooldown_minutes=int(os.getenv("EVENT_TRIGGER_COOLDOWN_MINUTES", "180")),
         profit_take_pct=float(os.getenv("PROFIT_TAKE_PCT", "20.0")),
         max_position_weight_pct=float(os.getenv("MAX_POSITION_WEIGHT_PCT", "20.0")),
+        llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL", "").strip(),
+        llm_fallback_base_url=os.getenv("LLM_FALLBACK_BASE_URL", "").strip(),
+        llm_fallback_api_key=os.getenv("LLM_FALLBACK_API_KEY", "").strip(),
     )
 
 

@@ -1172,6 +1172,113 @@ def test_benchmark_vs_spy_and_signal_attribution_stats_command(tmp_path: Path, m
     assert "maBuyOpp (1): 100% wins" in reply
 
 
+def test_llm_503_auto_failover_to_backup_gemini_model(tmp_path: Path, monkeypatch) -> None:
+    import analyst
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(analyst.time, "sleep", lambda _s: None)
+    settings = _make_settings(
+        tmp_path,
+        llm_api_key="AIza-test",
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        llm_model="gemini-4-hydrogen",
+    )
+    tried_models: list[str] = []
+
+    def fake_post(url, headers=None, json=None, timeout=150):
+        model = json["model"]
+        tried_models.append(model)
+        resp = MagicMock()
+        if model == "gemini-4-hydrogen":
+            resp.ok = False
+            resp.status_code = 503
+            resp.text = "This model is currently experiencing high demand."
+            return resp
+        resp.ok = True
+        resp.status_code = 200
+        resp.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"portfolio_pnl_impact":"Recovered via failover","key_news_catalysts":[],"risk_flags":[],"trade_ideas":[]}'
+                    }
+                }
+            ]
+        }
+        return resp
+
+    monkeypatch.setattr(analyst.requests, "post", fake_post)
+    _md, raw = analyst.generate_briefing(
+        settings=settings,
+        positions=[],
+        cash_data={"free": 100.0},
+        market_snapshots=[],
+        trigger_reason="Test 503",
+    )
+    assert "gemini-4-hydrogen" in tried_models
+    assert "gemini-3.8-flash" in tried_models
+    assert raw["portfolio_pnl_impact"] == "Recovered via failover"
+
+
+def test_scheduled_slot_not_truncated_and_82_positions_capped_and_health(tmp_path: Path) -> None:
+    import json as _json
+    import telegram_bot
+    from analyst import _build_llm_prompt, evaluate_trigger
+    from storage import Storage
+    from unittest.mock import MagicMock
+
+    settings = _make_settings(
+        tmp_path,
+        llm_api_key="AIza-test",
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        llm_model="gemini-4-hydrogen",
+        scheduled_briefing_times=("10:00", "15:30"),
+    )
+    # 6 moving stocks + scheduled slot 10:00 -> [slot 10:00] MUST remain in trigger_reason!
+    snaps = [
+        {"yahoo_symbol": f"S{i}", "t212_ticker": f"S{i}_US_EQ", "change_pct": 5.0, "move_threshold_pct": 2.0, "catalysts": []}
+        for i in range(6)
+    ]
+    morning = datetime(2026, 12, 10, 10, 5, tzinfo=ZoneInfo("America/New_York"))
+    reason = evaluate_trigger(
+        snaps, last_briefing_date="2026-12-09", settings=settings, now=morning, todays_triggers=[]
+    )
+    assert reason is not None and "[slot 10:00]" in reason
+
+    # 82 positions -> capped to 25 in LLM prompt with positions_total=82
+    many_positions = [
+        {"ticker": f"P{i}_US_EQ", "quantity": 1.0, "averagePrice": 100.0, "currentPrice": 105.0, "ppl": 5.0}
+        for i in range(82)
+    ]
+    prompt = _build_llm_prompt(
+        positions=many_positions,
+        cash_data={"free": 11.92, "invested": 8000.0, "total": 8011.92},
+        market_snapshots=snaps,
+        trigger_reason="Test",
+        settings=settings,
+    )
+    data_json = _json.loads(prompt.split("DATA:\n", 1)[1])
+    assert data_json["positions_total"] == 82
+    assert len(data_json["positions"]) == 25
+
+    # /health command reports monitor status & failover chain
+    storage = Storage(tmp_path / "health.db")
+    storage.save_portfolio_snapshot("live", {"free": 11.92}, many_positions)
+    bot = telegram_bot.TelegramBot(
+        bot_token="tok",
+        allowed_chat_id="12345",
+        storage=storage,
+        client=MagicMock(),
+        env="live",
+        settings=settings,
+    )
+    h = bot._handle_command("/health")
+    assert "Bot Health (LIVE)" in h
+    assert "gemini-4-hydrogen -> gemini-3.8-flash" in h
+    assert "slots=10:00,15:30" in h
+
+
+
 
 
 
