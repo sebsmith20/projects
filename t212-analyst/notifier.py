@@ -168,18 +168,32 @@ def send_notifications(
 
     # 3. Optional Telegram bot webhook (with one-tap inline Approve/Reject buttons)
     if settings.telegram_bot_token and settings.telegram_chat_id:
-        try:
-            url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
-            payload: dict[str, object] = {
-                "chat_id": settings.telegram_chat_id,
-                "text": message[:4000],
-            }
-            keyboard_props = all_pending_proposals if all_pending_proposals is not None else proposals
-            reply_markup = build_telegram_inline_keyboard(keyboard_props)
-            if reply_markup:
-                payload["reply_markup"] = reply_markup
-            resp = requests.post(url, json=payload, timeout=10)
-            if not resp.ok:
-                logger.warning("Telegram API returned %s: %s", resp.status_code, resp.text[:200])
-        except Exception as exc:
-            logger.warning("Failed to send Telegram notification: %s", exc)
+        url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
+        payload: dict[str, object] = {
+            "chat_id": settings.telegram_chat_id,
+            "text": message[:4000],
+        }
+        keyboard_props = all_pending_proposals if all_pending_proposals is not None else proposals
+        reply_markup = build_telegram_inline_keyboard(keyboard_props)
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+
+        for attempt in range(1, 3):
+            try:
+                resp = requests.post(url, json=payload, timeout=15)
+                if resp.ok:
+                    break
+                logger.warning(
+                    "Telegram API returned %s (attempt %d/2): %s",
+                    resp.status_code,
+                    attempt,
+                    resp.text[:200],
+                )
+                if resp.status_code == 400 and "reply_markup" in payload:
+                    payload.pop("reply_markup", None)
+                    continue
+                if resp.status_code >= 500 and attempt < 2:
+                    continue
+                break
+            except Exception as exc:
+                logger.warning("Failed to send Telegram notification (attempt %d/2): %s", attempt, exc)
