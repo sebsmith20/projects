@@ -87,6 +87,15 @@ def evaluate_trigger(
             vol_ratio = tech.get("volume_ratio_20d")
             if vol_ratio is not None and vol_ratio >= 2.0:
                 reasons.append(f"{sym} volume spike ({vol_ratio:.1f}x 20d avg)")
+            tech_4h = snap.get("technicals_4h") or {}
+            if tech_4h:
+                from market_data import evaluate_mtf_buy_setup
+
+                mtf = evaluate_mtf_buy_setup(tech, tech_4h)
+                if mtf == "STRONG_BUY_ZONE":
+                    reasons.append(
+                        f"{sym} 4h+1d BUY confluence (4h RSI={tech_4h.get('rsi_14')}, VSLRT={tech_4h.get('vslrt_state')})"
+                    )
 
         # Profit-taking trigger ONLY (never trigger sell on a drawdown)
         if positions and settings.profit_take_pct > 0:
@@ -408,7 +417,12 @@ def _apply_dynamic_buy_sizing(
         idea["entry_price"] = round(quote_price, 4)
 
         tech = (snap or {}).get("technicals") or {}
+        mtf_buy = (snap or {}).get("mtf_buy")
         tags: list[str] = []
+        if mtf_buy == "STRONG_BUY_ZONE":
+            tags.append("4h_1d_confluence")
+        elif mtf_buy == "4H_DIP_ENTRY":
+            tags.append("4h_dip")
         if tech.get("ma_buy_opp"):
             tags.append("maBuyOpp")
         if tech.get("vslrt_state") == "oversold":
@@ -563,9 +577,49 @@ def _build_llm_prompt(
         except Exception:
             high_corrs = {}
 
+    # Concurrently fetch 4-hour technicals for focus tickers (30m cached)
+    from concurrent.futures import ThreadPoolExecutor
+    from market_data import evaluate_mtf_buy_setup, fetch_4h_technicals
+
+    need_4h = [m for m in detailed_snaps if m.get("yahoo_symbol") and m.get("technicals_4h") is None]
+    if need_4h:
+        def _load_4h(snap_item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            ys = snap_item["yahoo_symbol"]
+            try:
+                return ys, fetch_4h_technicals(ys)
+            except Exception:
+                return ys, {}
+
+        with ThreadPoolExecutor(max_workers=min(6, len(need_4h))) as pool:
+            fetched_4h = dict(pool.map(_load_4h, need_4h))
+        for m in need_4h:
+            m["technicals_4h"] = fetched_4h.get(m["yahoo_symbol"], {})
+
     detailed_market = []
     for m in detailed_snaps:
         t = m.get("technicals") or {}
+        t4 = m.get("technicals_4h") or {}
+        mtf_buy = evaluate_mtf_buy_setup(t, t4)
+        m["mtf_buy"] = mtf_buy
+
+        tf4h_str = None
+        if t4:
+            p4: list[str] = []
+            if t4.get("rsi_14") is not None:
+                p4.append(f"R:{t4['rsi_14']}")
+            if t4.get("ema_20") is not None:
+                p4.append(f"E20:{t4['ema_20']}")
+            if t4.get("ema_100") is not None:
+                p4.append(f"E100:{t4['ema_100']}")
+            if t4.get("ema_200") is not None:
+                p4.append(f"E200:{t4['ema_200']}")
+            if t4.get("ma_buy_opp"):
+                p4.append("MAopp")
+            if t4.get("vslrt_z") is not None:
+                p4.append(f"V:{t4['vslrt_z']:+.1f}({t4.get('vslrt_state', '')})")
+            if p4:
+                tf4h_str = ",".join(p4)
+
         cats = [] if compact else [c[:60] for c in (m.get("catalysts") or [])[:1]]
         cat_set = set(m.get("catalysts") or [])
         news = (
@@ -631,6 +685,8 @@ def _build_llm_prompt(
             "ema200": t.get("ema_200"),
             "maBuyOpp": True if t.get("ma_buy_opp") else None,
             "vslrt": vslrt_str,
+            "tf4h": tf4h_str,
+            "mtfBuy": mtf_buy,
             "fund": fund_str,
             "hiCorr": corr_list,
             "earnIn": f"{earn_days}d" if earn_days is not None else None,
@@ -729,13 +785,16 @@ def _build_llm_prompt(
         '"risk_flags":["top 1-5"],'
         '"trade_ideas":[{"t212_ticker":"<t212>","yahoo_symbol":"<sym>","action":"BUY|SELL|HOLD",'
         '"allocation_pct":25.0,"quantity":0.0,"order_type":"MARKET|LIMIT","limit_price":null,'
-        '"reasoning":"concise rationale"}]}\n'
+        '"reasoning":"concise rationale citing 4h & Daily indicators"}]}\n'
         "Rules:\n"
+        "- PRIMARY BUY TIMING (4-Hour `tf4h` + Daily `1d` Timeframes): Base the majority of BUY decisions on 4h & Daily indicator confluence (`mtfBuy`):\n"
+        "  * `STRONG_BUY_ZONE` (both 4h & Daily confirm dip: 100/200 EMA touch/below, VSLRT oversold, or low RSI): highest-conviction BUY entries.\n"
+        "  * `4H_DIP_ENTRY` / `DAILY_DIP_ENTRY`: strong tactical BUY entry (use `LIMIT` near 4h/Daily EMA support when price is bouncing).\n"
+        "  * `DAILY_DIP_WAIT_4H` or `WAIT_OVERBOUGHT`: NEVER chase with a MARKET buy — use HOLD or a patient LIMIT buy at 4h EMA-20/100 or Daily EMA-100/200 support.\n"
+        "  * `NEUTRAL`: default to HOLD unless a proven 5y compounder has a clear catalyst/discount; do NOT force BUYs without 4h/Daily indicator confirmation.\n"
         "- Diversify BUYs across sectors; compare short-term (`5d%`/`20d%`) vs 5y compounders (`5y%`).\n"
-        "- Buying opportunity: `maBuyOpp:true` (touching/below 100/200d MA) or VSLRT `oversold` (z<=-1.8).\n"
         "- Quality filter (`fund`): avoid value traps (negative rev growth + negative margins + high D/E) even on MA dips.\n"
         "- Hidden concentration (`hiCorr`>=0.80): avoid stacking BUYs highly correlated with current holdings; note in `risk_flags`.\n"
-        "- Avoid chasing overbought (RSI>65 or VSLRT `overbought` z>=+1.8); use HOLD or pullback LIMIT.\n"
         "- Earnings (`earnIn`<=7d): warn in `risk_flags` and avoid aggressive MARKET buys.\n"
         "- Do NOT duplicate todays_prior_proposals.\n"
         f"- BUY: set `allocation_pct` (5-{max_single_pct:.0f}% of `available_after_pending`, total<=100%); fractional `quantity` is auto-sized.\n"

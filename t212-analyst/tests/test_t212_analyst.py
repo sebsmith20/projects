@@ -1034,13 +1034,30 @@ def test_telegram_portfolio_and_ticker_commands(tmp_path: Path, monkeypatch) -> 
         },
     )
     monkeypatch.setattr(telegram_bot, "fetch_upcoming_earnings_days", lambda sym, window_days=30: 5)
+    monkeypatch.setattr(
+        telegram_bot,
+        "fetch_4h_technicals",
+        lambda sym: {
+            "timeframe": "4h",
+            "rsi_14": 34.0,
+            "ema_20": 132.0,
+            "ema_100": 130.8,
+            "ema_200": 126.0,
+            "ma_buy_opp": True,
+            "vslrt_z": -1.95,
+            "vslrt_state": "oversold",
+            "buy_signal": True,
+            "overbought": False,
+        },
+    )
 
     tk_reply = bot._handle_command("/ticker nvda")
     assert "NVIDIA Corp (NVDA)" in tk_reply
     assert "BUYING OPPORTUNITY" in tk_reply
     assert "VSLRT:" in tk_reply and "oversold" in tk_reply
+    assert "4H Timeframe:" in tk_reply and "4H MA Opp" in tk_reply
     assert "Next Earnings: in 5 day(s) [EARNINGS RISK]" in tk_reply
-    assert "Verdict: Pullback / Buying Opportunity" in tk_reply
+    assert "Verdict (4h + Daily): Pullback / Buying Opportunity (4h + Daily Confluence)" in tk_reply
 
 
 def test_fundamentals_and_correlation_in_prompt_and_ticker(tmp_path: Path, monkeypatch) -> None:
@@ -1276,6 +1293,67 @@ def test_scheduled_slot_not_truncated_and_82_positions_capped_and_health(tmp_pat
     assert "Bot Health (LIVE)" in h
     assert "gemini-4-hydrogen -> gemini-3.8-flash" in h
     assert "slots=10:00,15:30" in h
+
+
+def test_4h_and_daily_mtf_buy_timing(tmp_path: Path, monkeypatch) -> None:
+    from analyst import _build_llm_prompt, evaluate_trigger
+    from market_data import (
+        _aggregate_hourly_to_4h,
+        _compute_4h_technicals,
+        evaluate_mtf_buy_setup,
+    )
+
+    # 160 hourly bars -> 40 four-hour candles with a steady pullback at the end
+    base_ts = 1760000000 - (1760000000 % 14400)
+    timestamps = [base_ts + i * 3600 for i in range(160)]
+    closes = [120.0 + (i * 0.2 if i < 120 else 24.0 - (i - 120) * 0.8) for i in range(160)]
+    volumes = [1000.0 for _ in range(160)]
+    c4, v4 = _aggregate_hourly_to_4h(timestamps, closes, volumes)
+    assert len(c4) == 40
+    assert v4[0] == pytest.approx(4000.0)
+
+    t4 = _compute_4h_technicals(c4, v4)
+    assert t4["timeframe"] == "4h"
+    assert t4["rsi_14"] is not None and t4["rsi_14"] < 40.0
+    assert t4["buy_signal"] is True
+
+    daily_dip = {"ma_buy_opp": True, "rsi_14": 41.0, "vslrt_state": "neutral"}
+    assert evaluate_mtf_buy_setup(daily_dip, t4) == "STRONG_BUY_ZONE"
+    assert evaluate_mtf_buy_setup(daily_dip, {"overbought": True, "rsi_14": 72.0}) == "DAILY_DIP_WAIT_4H"
+    assert evaluate_mtf_buy_setup({"rsi_14": 55.0}, t4) == "4H_DIP_ENTRY"
+    assert evaluate_mtf_buy_setup({"rsi_14": 71.0}, t4) == "WAIT_OVERBOUGHT"
+
+    # evaluate_trigger fires on 4h+1d BUY confluence
+    settings = _make_settings(tmp_path)
+    morning = datetime(2026, 12, 11, 10, 30, tzinfo=ZoneInfo("America/New_York"))
+    snaps = [
+        {
+            "yahoo_symbol": "NVDA",
+            "t212_ticker": "NVDA_US_EQ",
+            "price": 115.0,
+            "change_pct": -0.5,
+            "move_threshold_pct": 2.0,
+            "catalysts": [],
+            "technicals": daily_dip,
+            "technicals_4h": t4,
+        }
+    ]
+    reason = evaluate_trigger(
+        snaps, last_briefing_date="2026-12-11", settings=settings, now=morning
+    )
+    assert reason is not None and "4h+1d BUY confluence" in reason
+
+    # _build_llm_prompt embeds tf4h & mtfBuy: STRONG_BUY_ZONE
+    prompt = _build_llm_prompt(
+        positions=[],
+        cash_data={"free": 200.0, "invested": 0.0, "total": 200.0},
+        market_snapshots=snaps,
+        trigger_reason="Test",
+        settings=settings,
+    )
+    assert '"mtfBuy":"STRONG_BUY_ZONE"' in prompt
+    assert '"tf4h":' in prompt
+
 
 
 

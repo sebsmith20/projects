@@ -83,6 +83,37 @@ def run_cycle(
     )
     storage.save_benchmark_snapshot(settings.t212_env, cash_data, spy_price)
 
+    # Enrich Daily dip candidates with 30m-cached 4h technicals for 4h+Daily BUY confluence detection
+    if not force_analysis and not settings.daily_summary_only:
+        from concurrent.futures import ThreadPoolExecutor
+        from market_data import fetch_4h_technicals
+
+        dip_cands = [
+            m
+            for m in market_snapshots
+            if m.get("yahoo_symbol")
+            and (
+                (m.get("technicals") or {}).get("ma_buy_opp")
+                or (m.get("technicals") or {}).get("vslrt_state") == "oversold"
+                or (
+                    (m.get("technicals") or {}).get("rsi_14") is not None
+                    and float((m.get("technicals") or {})["rsi_14"]) <= 45.0
+                )
+            )
+        ][:15]
+        if dip_cands:
+            def _fetch_4h(item: dict) -> tuple[str, dict]:
+                ys = item["yahoo_symbol"]
+                try:
+                    return ys, fetch_4h_technicals(ys)
+                except Exception:
+                    return ys, {}
+
+            with ThreadPoolExecutor(max_workers=min(6, len(dip_cands))) as pool:
+                res_4h = dict(pool.map(_fetch_4h, dip_cands))
+            for item in dip_cands:
+                item["technicals_4h"] = res_4h.get(item["yahoo_symbol"], {})
+
     last_date = storage.get_last_briefing_date()
     today_utc_prefix = datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%d")
     todays_events = storage.get_todays_briefing_events(today_utc_prefix)

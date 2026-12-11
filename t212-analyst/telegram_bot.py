@@ -30,6 +30,8 @@ from market_data import (
     _fetch_chart_http,
     _fetch_chart_raw,
     compute_return_correlation,
+    evaluate_mtf_buy_setup,
+    fetch_4h_technicals,
     fetch_fundamentals,
     fetch_symbol_snapshot,
     fetch_upcoming_earnings_days,
@@ -230,6 +232,7 @@ class TelegramBot:
         snap: dict[str, Any],
         earnings_days: int | None,
         fundamentals: dict[str, Any] | None = None,
+        tech_4h: dict[str, Any] | None = None,
     ) -> str:
         ys = str(snap.get("yahoo_symbol") or "")
         name = str(snap.get("name") or ys)
@@ -239,6 +242,7 @@ class TelegramBot:
         ccy = snap.get("currency") or ""
         chg = snap.get("change_pct")
         t = snap.get("technicals") or {}
+        t4 = tech_4h if tech_4h is not None else (snap.get("technicals_4h") or {})
 
         if price is None:
             return f"Could not fetch market data for '{ys}'. Check the symbol (e.g. NVDA, BARC.L, SPY)."
@@ -263,18 +267,18 @@ class TelegramBot:
             if val is not None:
                 ema_parts.append(f"{label} {val}")
         if ema_parts:
-            lines.append("EMAs: " + " | ".join(ema_parts))
+            lines.append("Daily EMAs: " + " | ".join(ema_parts))
 
         ma_opp = bool(t.get("ma_buy_opp"))
         lines.append(
-            "MA Signal: BUYING OPPORTUNITY (touching/below 100/200d MA)"
+            "Daily MA Signal: BUYING OPPORTUNITY (touching/below 100/200d MA)"
             if ma_opp
-            else "MA Signal: Above 100/200d MA"
+            else "Daily MA Signal: Above 100/200d MA"
         )
 
         stat_parts = []
         if t.get("rsi_14") is not None:
-            stat_parts.append(f"RSI-14: {t['rsi_14']}")
+            stat_parts.append(f"Daily RSI-14: {t['rsi_14']}")
         if t.get("volume_ratio_20d") is not None:
             stat_parts.append(f"Vol: {t['volume_ratio_20d']}x")
         if t.get("pct_from_52w_high") is not None:
@@ -284,7 +288,24 @@ class TelegramBot:
 
         vslrt_state = t.get("vslrt_state")
         if t.get("vslrt_z") is not None and t.get("vslrt_slope_pct") is not None:
-            lines.append(f"VSLRT: slope {t['vslrt_slope_pct']:+.2f}% | z={t['vslrt_z']:+.2f} ({vslrt_state or 'neutral'})")
+            lines.append(f"Daily VSLRT: slope {t['vslrt_slope_pct']:+.2f}% | z={t['vslrt_z']:+.2f} ({vslrt_state or 'neutral'})")
+
+        if t4:
+            p4_parts: list[str] = []
+            if t4.get("rsi_14") is not None:
+                p4_parts.append(f"RSI-14 {t4['rsi_14']}")
+            e4 = []
+            for lbl, key in [("20", "ema_20"), ("100", "ema_100"), ("200", "ema_200")]:
+                if t4.get(key) is not None:
+                    e4.append(f"{lbl}:{t4[key]}")
+            if e4:
+                p4_parts.append("EMAs " + "/".join(e4))
+            if t4.get("vslrt_z") is not None:
+                p4_parts.append(f"VSLRT z={t4['vslrt_z']:+.2f} ({t4.get('vslrt_state') or 'neutral'})")
+            if t4.get("ma_buy_opp"):
+                p4_parts.append("4H MA Opp")
+            if p4_parts:
+                lines.append("4H Timeframe: " + " | ".join(p4_parts))
 
         fund = fundamentals or {}
         if fund:
@@ -308,15 +329,18 @@ class TelegramBot:
         else:
             lines.append("Next Earnings: None within 30d")
 
-        # Quick technical verdict
-        rsi = t.get("rsi_14")
-        if ma_opp or vslrt_state == "oversold" or (rsi is not None and float(rsi) <= 35.0):
-            verdict = "Pullback / Buying Opportunity"
-        elif vslrt_state == "overbought" or (rsi is not None and float(rsi) >= 68.0):
-            verdict = "Extended / Overbought — wait for pullback or consider trim if in profit"
-        else:
-            verdict = "Neutral / Hold"
-        lines.append(f"\nVerdict: {verdict}")
+        # Multi-timeframe (4h + Daily) technical verdict
+        mtf = evaluate_mtf_buy_setup(t, t4)
+        verdict_map = {
+            "STRONG_BUY_ZONE": "Pullback / Buying Opportunity (4h + Daily Confluence)",
+            "4H_DIP_ENTRY": "4H Pullback Entry (Daily trend supportive)",
+            "DAILY_DIP_ENTRY": "Pullback / Buying Opportunity (Daily support)",
+            "DAILY_DIP_WAIT_4H": "Daily Dip — 4H stretched (use patient LIMIT near 4h EMA)",
+            "WAIT_OVERBOUGHT": "Extended / Overbought — wait for pullback or consider trim if in profit",
+            "NEUTRAL": "Neutral / Hold",
+        }
+        verdict = verdict_map.get(mtf, "Neutral / Hold")
+        lines.append(f"\nVerdict (4h + Daily): {verdict}")
 
         news = snap.get("news") or []
         if news:
@@ -571,7 +595,10 @@ class TelegramBot:
                 )
                 earnings_days = fetch_upcoming_earnings_days(yahoo_sym, window_days=30)
                 fundamentals = fetch_fundamentals(yahoo_sym)
-                return self._format_ticker_card(snap, earnings_days, fundamentals=fundamentals)
+                tech_4h = fetch_4h_technicals(yahoo_sym)
+                return self._format_ticker_card(
+                    snap, earnings_days, fundamentals=fundamentals, tech_4h=tech_4h
+                )
             except Exception as exc:
                 logger.exception("Error fetching /ticker %s.", query)
                 return f"Failed to fetch ticker '{query}': {exc}"
