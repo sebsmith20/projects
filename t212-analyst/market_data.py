@@ -377,7 +377,7 @@ def evaluate_mtf_buy_setup(
     daily_tech: dict[str, Any] | None,
     tech_4h: dict[str, Any] | None,
 ) -> str:
-    """Classify multi-timeframe BUY timing across Daily (1d) and 4-Hour (4h) indicators."""
+    """Classify BUY timing with Daily (1d) as primary driver (~75-80%) and 4-Hour (4h) as timing refinement (~20-25%)."""
     d = daily_tech or {}
     h = tech_4h or {}
 
@@ -405,16 +405,20 @@ def evaluate_mtf_buy_setup(
         or (h_rsi is not None and float(h_rsi) >= 68.0)
     )
 
+    # Daily is the primary gate:
+    if d_ob:
+        return "WAIT_OVERBOUGHT"
     if d_buy and h_buy:
         return "STRONG_BUY_ZONE"
-    if d_ob or (h_ob and not d_buy):
-        return "WAIT_OVERBOUGHT"
     if d_buy and h_ob:
         return "DAILY_DIP_WAIT_4H"
-    if h_buy and not d_ob:
-        return "4H_DIP_ENTRY"
     if d_buy:
         return "DAILY_DIP_ENTRY"
+    # Daily is neutral — 4h only acts as a secondary timing cue (or overbought caution):
+    if h_ob:
+        return "WAIT_OVERBOUGHT"
+    if h_buy:
+        return "4H_DIP_ENTRY"
     return "NEUTRAL"
 
 

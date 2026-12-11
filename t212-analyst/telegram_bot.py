@@ -329,18 +329,18 @@ class TelegramBot:
         else:
             lines.append("Next Earnings: None within 30d")
 
-        # Multi-timeframe (4h + Daily) technical verdict
+        # Multi-timeframe verdict (Daily primary + 4h timing refinement)
         mtf = evaluate_mtf_buy_setup(t, t4)
         verdict_map = {
-            "STRONG_BUY_ZONE": "Pullback / Buying Opportunity (4h + Daily Confluence)",
-            "4H_DIP_ENTRY": "4H Pullback Entry (Daily trend supportive)",
-            "DAILY_DIP_ENTRY": "Pullback / Buying Opportunity (Daily support)",
-            "DAILY_DIP_WAIT_4H": "Daily Dip — 4H stretched (use patient LIMIT near 4h EMA)",
+            "STRONG_BUY_ZONE": "Strong Buy Zone (Daily dip confirmed by 4h)",
+            "DAILY_DIP_ENTRY": "Buy Opportunity (Daily support; 4h neutral)",
+            "DAILY_DIP_WAIT_4H": "Daily Buy Opportunity — 4h stretched (use LIMIT near 4h EMA)",
+            "4H_DIP_ENTRY": "Secondary 4h Dip Only (Daily neutral — smaller size or wait)",
             "WAIT_OVERBOUGHT": "Extended / Overbought — wait for pullback or consider trim if in profit",
             "NEUTRAL": "Neutral / Hold",
         }
         verdict = verdict_map.get(mtf, "Neutral / Hold")
-        lines.append(f"\nVerdict (4h + Daily): {verdict}")
+        lines.append(f"\nVerdict (Daily primary + 4h): {verdict}")
 
         news = snap.get("news") or []
         if news:

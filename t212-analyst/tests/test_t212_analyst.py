@@ -1057,7 +1057,7 @@ def test_telegram_portfolio_and_ticker_commands(tmp_path: Path, monkeypatch) -> 
     assert "VSLRT:" in tk_reply and "oversold" in tk_reply
     assert "4H Timeframe:" in tk_reply and "4H MA Opp" in tk_reply
     assert "Next Earnings: in 5 day(s) [EARNINGS RISK]" in tk_reply
-    assert "Verdict (4h + Daily): Pullback / Buying Opportunity (4h + Daily Confluence)" in tk_reply
+    assert "Verdict (Daily primary + 4h): Strong Buy Zone (Daily dip confirmed by 4h)" in tk_reply
 
 
 def test_fundamentals_and_correlation_in_prompt_and_ticker(tmp_path: Path, monkeypatch) -> None:
