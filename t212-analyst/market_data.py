@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -258,6 +259,163 @@ _EARNINGS_CACHE_LOCK = threading.Lock()
 _EARNINGS_CACHE: dict[tuple[str, str], int | None] = {}
 _FUNDAMENTALS_CACHE_LOCK = threading.Lock()
 _FUNDAMENTALS_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_TECH_4H_CACHE_LOCK = threading.Lock()
+_TECH_4H_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_TECH_4H_TTL_SECONDS = 1800.0  # 30 minutes
+
+
+def _aggregate_hourly_to_4h(
+    timestamps: list[int],
+    closes: list[float | None],
+    volumes: list[float | None],
+) -> tuple[list[float], list[float]]:
+    """Aggregate hourly bars into UTC 4-hour candles (last close, summed volume per 4h bucket)."""
+    buckets: list[tuple[tuple[int, int, int, int], float, float]] = []
+    bucket_idx: dict[tuple[int, int, int, int], int] = {}
+
+    for i, ts in enumerate(timestamps):
+        if i >= len(closes) or closes[i] is None:
+            continue
+        c = float(closes[i])
+        if not math.isfinite(c) or c <= 0:
+            continue
+        v = float(volumes[i]) if (i < len(volumes) and volumes[i] is not None) else 0.0
+        if not math.isfinite(v) or v < 0:
+            v = 0.0
+
+        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+        key = (dt.year, dt.month, dt.day, dt.hour // 4)
+        pos = bucket_idx.get(key)
+        if pos is None:
+            bucket_idx[key] = len(buckets)
+            buckets.append((key, c, v))
+        else:
+            prev_key, _prev_c, prev_v = buckets[pos]
+            buckets[pos] = (prev_key, c, prev_v + v)
+
+    return [b[1] for b in buckets], [b[2] for b in buckets]
+
+
+def _compute_4h_technicals(closes_4h: list[float], volumes_4h: list[float]) -> dict[str, Any]:
+    """Compute RSI-14, 20/100/200 EMAs, ma_buy_opp, and VSLRT on 4-hour candles."""
+    if len(closes_4h) < 15:
+        return {}
+    price = closes_4h[-1]
+    ema20 = _compute_ema(closes_4h, 20)
+    ema100 = _compute_ema(closes_4h, 100)
+    ema200 = _compute_ema(closes_4h, 200)
+    rsi14 = _compute_rsi(closes_4h, 14)
+    vslrt_slope, vslrt_z, vslrt_state = _compute_vslrt(closes_4h, volumes_4h, period=20)
+
+    long_emas = [m for m in (ema100, ema200) if m is not None and m > 0]
+    ma_buy_opp = any(price <= m * 1.005 for m in long_emas)
+    buy_signal = bool(
+        ma_buy_opp
+        or vslrt_state == "oversold"
+        or (rsi14 is not None and rsi14 <= 40.0)
+    )
+    overbought = bool(
+        vslrt_state == "overbought"
+        or (rsi14 is not None and rsi14 >= 68.0)
+    )
+
+    return {
+        "timeframe": "4h",
+        "bars_4h": len(closes_4h),
+        "rsi_14": round(rsi14, 1) if rsi14 is not None else None,
+        "ema_20": round(ema20, 2) if ema20 is not None else None,
+        "ema_100": round(ema100, 2) if ema100 is not None else None,
+        "ema_200": round(ema200, 2) if ema200 is not None else None,
+        "ma_buy_opp": ma_buy_opp,
+        "vslrt_slope_pct": vslrt_slope,
+        "vslrt_z": vslrt_z,
+        "vslrt_state": vslrt_state,
+        "buy_signal": buy_signal,
+        "overbought": overbought,
+    }
+
+
+def fetch_4h_technicals(yahoo_symbol: str) -> dict[str, Any]:
+    """Fetch 1h Yahoo Finance bars, aggregate into 4-hour candles, and compute 4h indicators (30m TTL cache)."""
+    if not yahoo_symbol or yahoo_symbol.startswith("^") or "=" in yahoo_symbol:
+        return {}
+    now_ts = time.time()
+    with _TECH_4H_CACHE_LOCK:
+        cached = _TECH_4H_CACHE.get(yahoo_symbol)
+        if cached is not None and (now_ts - cached[0]) < _TECH_4H_TTL_SECONDS:
+            return dict(cached[1])
+
+    tech_4h: dict[str, Any] = {}
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
+    for rng in ("6mo", "60d"):
+        try:
+            sess = _get_http_session()
+            resp = sess.get(url, params={"range": rng, "interval": "60m"}, timeout=8)
+            if not resp.ok:
+                continue
+            data = resp.json()
+            result = (data.get("chart", {}).get("result") or [None])[0]
+            if not result:
+                continue
+            timestamps = result.get("timestamp") or []
+            quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+            raw_closes = quote.get("close") or []
+            raw_volumes = quote.get("volume") or []
+            closes_4h, volumes_4h = _aggregate_hourly_to_4h(timestamps, raw_closes, raw_volumes)
+            if len(closes_4h) >= 15:
+                tech_4h = _compute_4h_technicals(closes_4h, volumes_4h)
+                break
+        except Exception as exc:
+            logger.debug("4h chart fetch (%s) failed for %s: %s", rng, yahoo_symbol, exc)
+
+    with _TECH_4H_CACHE_LOCK:
+        _TECH_4H_CACHE[yahoo_symbol] = (now_ts, dict(tech_4h))
+    return tech_4h
+
+
+def evaluate_mtf_buy_setup(
+    daily_tech: dict[str, Any] | None,
+    tech_4h: dict[str, Any] | None,
+) -> str:
+    """Classify multi-timeframe BUY timing across Daily (1d) and 4-Hour (4h) indicators."""
+    d = daily_tech or {}
+    h = tech_4h or {}
+
+    d_rsi = d.get("rsi_14")
+    d_buy = bool(
+        d.get("ma_buy_opp")
+        or d.get("vslrt_state") == "oversold"
+        or (d_rsi is not None and float(d_rsi) <= 45.0)
+    )
+    d_ob = bool(
+        d.get("vslrt_state") == "overbought"
+        or (d_rsi is not None and float(d_rsi) >= 68.0)
+    )
+
+    h_rsi = h.get("rsi_14")
+    h_buy = bool(
+        h.get("buy_signal")
+        or h.get("ma_buy_opp")
+        or h.get("vslrt_state") == "oversold"
+        or (h_rsi is not None and float(h_rsi) <= 40.0)
+    )
+    h_ob = bool(
+        h.get("overbought")
+        or h.get("vslrt_state") == "overbought"
+        or (h_rsi is not None and float(h_rsi) >= 68.0)
+    )
+
+    if d_buy and h_buy:
+        return "STRONG_BUY_ZONE"
+    if d_ob or (h_ob and not d_buy):
+        return "WAIT_OVERBOUGHT"
+    if d_buy and h_ob:
+        return "DAILY_DIP_WAIT_4H"
+    if h_buy and not d_ob:
+        return "4H_DIP_ENTRY"
+    if d_buy:
+        return "DAILY_DIP_ENTRY"
+    return "NEUTRAL"
 
 
 def _get_http_session() -> requests.Session:
