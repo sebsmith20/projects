@@ -785,13 +785,16 @@ def _build_llm_prompt(
         '"risk_flags":["top 1-5"],'
         '"trade_ideas":[{"t212_ticker":"<t212>","yahoo_symbol":"<sym>","action":"BUY|SELL|HOLD",'
         '"allocation_pct":25.0,"quantity":0.0,"order_type":"MARKET|LIMIT","limit_price":null,'
-        '"reasoning":"concise rationale citing 4h & Daily indicators"}]}\n'
+        '"reasoning":"concise rationale citing Daily (primary) & 4h (timing) indicators"}]}\n'
         "Rules:\n"
-        "- PRIMARY BUY TIMING (4-Hour `tf4h` + Daily `1d` Timeframes): Base the majority of BUY decisions on 4h & Daily indicator confluence (`mtfBuy`):\n"
-        "  * `STRONG_BUY_ZONE` (both 4h & Daily confirm dip: 100/200 EMA touch/below, VSLRT oversold, or low RSI): highest-conviction BUY entries.\n"
-        "  * `4H_DIP_ENTRY` / `DAILY_DIP_ENTRY`: strong tactical BUY entry (use `LIMIT` near 4h/Daily EMA support when price is bouncing).\n"
-        "  * `DAILY_DIP_WAIT_4H` or `WAIT_OVERBOUGHT`: NEVER chase with a MARKET buy — use HOLD or a patient LIMIT buy at 4h EMA-20/100 or Daily EMA-100/200 support.\n"
-        "  * `NEUTRAL`: default to HOLD unless a proven 5y compounder has a clear catalyst/discount; do NOT force BUYs without 4h/Daily indicator confirmation.\n"
+        "- PRIMARY BUY FRAMEWORK (Daily ~75-80% primary, 4-Hour `tf4h` ~20-25% entry refinement via `mtfBuy`):\n"
+        "  * Daily indicators (100/200d EMA `maBuyOpp`, Daily VSLRT oversold, Daily RSI, 5y compounder pullback) are the MAIN driver of BUY decisions.\n"
+        "  * Use 4-Hour (`tf4h`) as a secondary timing element to refine entry type (`MARKET` vs `LIMIT`) and sizing:\n"
+        "    - `STRONG_BUY_ZONE` (Daily buy + 4h confirms): highest-conviction BUY & largest pot share.\n"
+        "    - `DAILY_DIP_ENTRY` (Daily buy, 4h neutral): strong primary BUY on the Daily setup.\n"
+        "    - `DAILY_DIP_WAIT_4H` (Daily buy, 4h stretched): still a valid Daily BUY, prefer a `LIMIT` order near 4h EMA-20/100 instead of chasing `MARKET`.\n"
+        "    - `4H_DIP_ENTRY` (4h dip only, Daily neutral): secondary/lower-conviction setup — prefer Daily setups first, or use a smaller `allocation_pct` / conservative `LIMIT`.\n"
+        "    - `WAIT_OVERBOUGHT` or `NEUTRAL`: default to `HOLD` (or patient `LIMIT` near Daily EMA support); do NOT force BUYs without Daily indicator support.\n"
         "- Diversify BUYs across sectors; compare short-term (`5d%`/`20d%`) vs 5y compounders (`5y%`).\n"
         "- Quality filter (`fund`): avoid value traps (negative rev growth + negative margins + high D/E) even on MA dips.\n"
         "- Hidden concentration (`hiCorr`>=0.80): avoid stacking BUYs highly correlated with current holdings; note in `risk_flags`.\n"
