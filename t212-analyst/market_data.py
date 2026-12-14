@@ -275,11 +275,11 @@ def _compute_vslrt_details(
 
     # Rough-area oversold / overbought matching TradingView VSLRT charts:
     # Catches deep LT(50) orange/blue line extremes (even as ST(20) bars shrink/turn)
-    # as well as deep ST(20) column extremes.
-    is_lt_oversold = lt_pct is not None and lt_z is not None and lt_pct < -2.0 and lt_z <= -1.3
-    is_st_oversold = st_pct < -2.0 and st_z <= -1.6
-    is_lt_overbought = lt_pct is not None and lt_z is not None and lt_pct > 2.0 and lt_z >= 1.3
-    is_st_overbought = st_pct > 2.0 and st_z >= 1.6
+    # as well as ST(20) column extremes in the rough oversold/overbought zone.
+    is_lt_oversold = lt_pct is not None and lt_z is not None and lt_pct < -1.5 and lt_z <= -1.1
+    is_st_oversold = st_pct < -1.5 and st_z <= -1.4
+    is_lt_overbought = lt_pct is not None and lt_z is not None and lt_pct > 1.5 and lt_z >= 1.1
+    is_st_overbought = st_pct > 1.5 and st_z >= 1.4
 
     if is_lt_oversold or is_st_oversold:
         state = "oversold"
@@ -376,9 +376,9 @@ def _compute_technicals(
     vslrt_z = vslrt_det.get("vslrt_z")
     vslrt_state = vslrt_det.get("vslrt_state")
 
-    # Rough-area tolerance: within 2% above or anywhere below the 100/200 EMA/SMA
+    # Rough-area tolerance: within 3.5% above or anywhere below the 100/200 EMA/SMA
     long_mas = [m for m in (sma100, sma200, ema100, ema200) if m is not None and m > 0]
-    ma_buy_opp = any(price <= m * 1.02 for m in long_mas)
+    ma_buy_opp = any(price <= m * 1.035 for m in long_mas)
 
     high_52w = max(closes[-252:])
     low_52w = min(closes[-252:])
@@ -491,7 +491,7 @@ def _compute_4h_technicals(closes_4h: list[float], volumes_4h: list[float]) -> d
     vslrt_slope, vslrt_z, vslrt_state = _compute_vslrt(closes_4h, volumes_4h, period=20)
 
     long_emas = [m for m in (ema100, ema200) if m is not None and m > 0]
-    ma_buy_opp = any(price <= m * 1.02 for m in long_emas)
+    ma_buy_opp = any(price <= m * 1.035 for m in long_emas)
     buy_signal = bool(
         ma_buy_opp
         or vslrt_state == "oversold"
