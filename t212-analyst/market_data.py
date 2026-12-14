@@ -222,7 +222,7 @@ def _compute_vslrt_details(
         delta_up.append(vol * rate_up)
         delta_dn.append(vol * rate_dn)
 
-    # Short-term trend series (exact linreg(close, len1, 0) - linreg(close, len1, 1))
+    # Short-term trend series (len1 = 20 columns)
     st_pct_series: list[float] = []
     st_raw_last = 0.0
     for end_idx in range(len1, n + 1):
@@ -242,37 +242,57 @@ def _compute_vslrt_details(
     slope_vol_dn_st = _ols_slope(delta_dn[-len1:])
     st_strength = _vslrt_strength(slope_p_st, slope_vol_up_st, slope_vol_dn_st)
 
-    # Long-term trend (len2 = 50)
+    # Long-term trend series (len2 = 50 orange/blue line)
+    lt_pct_series: list[float] = []
     lt_raw: float | None = None
     lt_pct: float | None = None
     lt_strength: int | None = None
     if n >= len2:
-        slope_p_lt = _ols_slope(c_win[-len2:])
-        lt_raw = slope_p_lt * len2
-        lt_pct = (lt_raw / c_win[-1]) * 100.0 if c_win[-1] > 0 else 0.0
+        for end_idx in range(len2, n + 1):
+            seg_lt = c_win[end_idx - len2 : end_idx]
+            slope_lt = _ols_slope(seg_lt)
+            lt_val = slope_lt * len2
+            lt_raw = lt_val
+            px_lt = seg_lt[-1]
+            lt_pct_series.append((lt_val / px_lt) * 100.0 if px_lt > 0 else 0.0)
+        lt_pct = lt_pct_series[-1]
+        slope_p_lt = (lt_raw or 0.0) / len2
         slope_vol_up_lt = _ols_slope(delta_up[-len2:])
         slope_vol_dn_lt = _ols_slope(delta_dn[-len2:])
         lt_strength = _vslrt_strength(slope_p_lt, slope_vol_up_lt, slope_vol_dn_lt)
 
-    # Historical z-score of normalized short-term VSLRT oscillator over trailing `lookback` bars
-    hist = st_pct_series[-lookback:]
-    if len(hist) >= 20:
+    def _series_z(series: list[float]) -> float:
+        hist = series[-lookback:]
+        if len(hist) < 20:
+            return 0.0
         mean_h = sum(hist) / len(hist)
         var_h = sum((x - mean_h) ** 2 for x in hist) / len(hist)
         std_h = math.sqrt(var_h)
-        z_score = (st_pct - mean_h) / std_h if std_h > 1e-6 else 0.0
-    else:
-        z_score = 0.0
+        return (series[-1] - mean_h) / std_h if std_h > 1e-6 else 0.0
 
-    # Strict overbought/oversold: requires BOTH a genuine directional trend AND a historical extreme
-    if st_pct > 2.0 and z_score >= 1.8:
-        state = "overbought"
-    elif st_pct < -2.0 and z_score <= -1.8:
+    st_z = _series_z(st_pct_series)
+    lt_z = _series_z(lt_pct_series) if lt_pct_series else None
+
+    # Rough-area oversold / overbought matching TradingView VSLRT charts:
+    # Catches deep LT(50) orange/blue line extremes (even as ST(20) bars shrink/turn)
+    # as well as deep ST(20) column extremes.
+    is_lt_oversold = lt_pct is not None and lt_z is not None and lt_pct < -2.0 and lt_z <= -1.3
+    is_st_oversold = st_pct < -2.0 and st_z <= -1.6
+    is_lt_overbought = lt_pct is not None and lt_z is not None and lt_pct > 2.0 and lt_z >= 1.3
+    is_st_overbought = st_pct > 2.0 and st_z >= 1.6
+
+    if is_lt_oversold or is_st_oversold:
         state = "oversold"
-    elif st_pct >= 0:
+        z_score = min(st_z, lt_z) if lt_z is not None else st_z
+    elif is_lt_overbought or is_st_overbought:
+        state = "overbought"
+        z_score = max(st_z, lt_z) if lt_z is not None else st_z
+    elif (lt_pct if lt_pct is not None else st_pct) >= 0:
         state = "bullish"
+        z_score = lt_z if lt_z is not None else st_z
     else:
         state = "bearish"
+        z_score = lt_z if lt_z is not None else st_z
 
     return {
         "vslrt_slope_pct": round(st_pct, 2),
@@ -282,6 +302,7 @@ def _compute_vslrt_details(
         "vslrt_st_strength": st_strength,
         "vslrt_lt_val": round(lt_raw, 3) if lt_raw is not None else None,
         "vslrt_lt_pct": round(lt_pct, 2) if lt_pct is not None else None,
+        "vslrt_lt_z": round(lt_z, 2) if lt_z is not None else None,
         "vslrt_lt_strength": lt_strength,
     }
 
@@ -355,8 +376,9 @@ def _compute_technicals(
     vslrt_z = vslrt_det.get("vslrt_z")
     vslrt_state = vslrt_det.get("vslrt_state")
 
+    # Rough-area tolerance: within 2% above or anywhere below the 100/200 EMA/SMA
     long_mas = [m for m in (sma100, sma200, ema100, ema200) if m is not None and m > 0]
-    ma_buy_opp = any(price <= m * 1.005 for m in long_mas)
+    ma_buy_opp = any(price <= m * 1.02 for m in long_mas)
 
     high_52w = max(closes[-252:])
     low_52w = min(closes[-252:])
@@ -469,7 +491,7 @@ def _compute_4h_technicals(closes_4h: list[float], volumes_4h: list[float]) -> d
     vslrt_slope, vslrt_z, vslrt_state = _compute_vslrt(closes_4h, volumes_4h, period=20)
 
     long_emas = [m for m in (ema100, ema200) if m is not None and m > 0]
-    ma_buy_opp = any(price <= m * 1.005 for m in long_emas)
+    ma_buy_opp = any(price <= m * 1.02 for m in long_emas)
     buy_signal = bool(
         ma_buy_opp
         or vslrt_state == "oversold"

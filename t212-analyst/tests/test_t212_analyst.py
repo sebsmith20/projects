@@ -633,14 +633,25 @@ def test_ema_100_200_buy_opp_and_vslrt_indicators(tmp_path: Path) -> None:
     assert tech["vslrt_slope_pct"] is not None and tech["vslrt_slope_pct"] < -2.0
     assert tech["vslrt_z"] is not None and tech["vslrt_z"] <= -1.8
 
-    # 3. Genuine sustained multi-week rally -> overbought
+    # 3. Chart 3 pattern: drop below 100/200 EMA then stabilize sideways for 18 days
+    # (ST-20 histogram shrinks near 0 while LT-50 orange line stays deeply oversold)
+    stabilized = (
+        [100.0 + (0.4 * i) for i in range(180)]
+        + [172.0 - (2.8 * i) for i in range(15)]
+        + [131.0 + (0.1 * i) for i in range(18)]
+    )
+    tech_stab = _compute_technicals(stabilized, [1_000_000.0] * len(stabilized))
+    assert tech_stab["ma_buy_opp"] is True
+    assert tech_stab["vslrt_state"] == "oversold"
+
+    # 4. Genuine sustained multi-week rally -> overbought (mirror SELL setup)
     rally_closes = [100.0 + (0.05 * i) for i in range(180)] + [109.0 + (2.5 * i) for i in range(20)]
     slope_ob, z_ob, state_ob = _compute_vslrt(rally_closes, [1_000_000.0] * 200, period=20)
     assert state_ob == "overbought"
     assert slope_ob is not None and slope_ob > 2.0
-    assert z_ob is not None and z_ob >= 1.8
+    assert z_ob is not None and z_ob >= 1.6
 
-    # 4. evaluate_trigger fires on VSLRT oversold
+    # 5. evaluate_trigger fires on VSLRT oversold
     settings = _make_settings(tmp_path)
     morning = datetime(2026, 12, 5, 10, 30, tzinfo=ZoneInfo("America/New_York"))
     snaps = [{"yahoo_symbol": "NVDA", "change_pct": -0.8, "move_threshold_pct": 2.0, "catalysts": [], "technicals": tech}]
