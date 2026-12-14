@@ -788,7 +788,7 @@ def _build_llm_prompt(
         '"reasoning":"concise rationale citing Daily (primary) & 4h (timing) indicators"}]}\n'
         "Rules:\n"
         "- PRIMARY BUY FRAMEWORK (Daily ~75-80% primary, 4-Hour `tf4h` ~20-25% entry refinement via `mtfBuy`):\n"
-        "  * Daily indicators (100/200d EMA `maBuyOpp`, Daily VSLRT oversold, Daily RSI, 5y compounder pullback) are the MAIN driver of BUY decisions.\n"
+        "  * Classic BUY setup: price in the rough area around/below the 100/200 EMA (`maBuyOpp:true`) with VSLRT in `oversold` territory (deep negative LT-50 orange line or ST-20 red columns, even as ST-20 bars begin shrinking/stabilizing). Treat levels with a pinch of salt — if it's in that rough zone, treat it as a valid BUY.\n"
         "  * Use 4-Hour (`tf4h`) as a secondary timing element to refine entry type (`MARKET` vs `LIMIT`) and sizing:\n"
         "    - `STRONG_BUY_ZONE` (Daily buy + 4h confirms): highest-conviction BUY & largest pot share.\n"
         "    - `DAILY_DIP_ENTRY` (Daily buy, 4h neutral): strong primary BUY on the Daily setup.\n"
@@ -801,7 +801,7 @@ def _build_llm_prompt(
         "- Earnings (`earnIn`<=7d): warn in `risk_flags` and avoid aggressive MARKET buys.\n"
         "- Do NOT duplicate todays_prior_proposals.\n"
         f"- BUY: set `allocation_pct` (5-{max_single_pct:.0f}% of `available_after_pending`, total<=100%); fractional `quantity` is auto-sized.\n"
-        "- SELL: ONLY trim/sell held positions in profit (>=+20% or overbought); NEVER sell long-term holdings on drawdowns.\n"
+        "- SELL (Mirror Setup — Profit-Only): ONLY suggest SELL/trim on held positions that are IN PROFIT when stretched well above 100/200 EMA with VSLRT in `overbought` territory (high LT-50 blue line / ST-20 green columns) or >= +20% gain; NEVER sell long-term holdings on drawdowns. Set `allocation_pct` to 0 and `quantity` up to currently held shares.\n"
         "- HOLD: `quantity`=0, `allocation_pct`=0.\n\n"
         f"DATA:\n{json.dumps(context, separators=(',', ':'))}"
     )

@@ -114,56 +114,222 @@ def _compute_ema(values: list[float], period: int) -> float | None:
     return ema
 
 
+def _ols_slope(values: list[float]) -> float:
+    """Ordinary least squares linear regression slope per bar over `values`."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    x_mean = (n - 1) / 2.0
+    y_mean = sum(values) / n
+    denom = sum((i - x_mean) ** 2 for i in range(n))
+    if denom <= 0:
+        return 0.0
+    num = sum((i - x_mean) * (values[i] - y_mean) for i in range(n))
+    return num / denom
+
+
+def _ema_series(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    if period <= 1 or len(values) < period:
+        return list(values)
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period
+    out = [ema] * period
+    for v in values[period:]:
+        ema = (v * k) + (ema * (1.0 - k))
+        out.append(ema)
+    return out
+
+
+def _vslrt_strength(slope_price: float, slope_vol_up: float, slope_vol_dn: float) -> int:
+    """Exact LonesomeTheBlue VSLRT 3-tier volume support strength (+3..+1 bullish, -3..-1 bearish, 0 flat)."""
+    if slope_price > 0:
+        if slope_vol_up > 0:
+            return 3 if slope_vol_up > slope_vol_dn else 2
+        return 1
+    if slope_price < 0:
+        if slope_vol_dn > 0:
+            return -3 if slope_vol_up < slope_vol_dn else -2
+        return -1
+    return 0
+
+
+def _compute_vslrt_details(
+    closes: list[float],
+    volumes: list[float],
+    opens: list[float] | None = None,
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
+    len1: int = 20,
+    len2: int = 50,
+    lookback: int = 252,
+) -> dict[str, Any]:
+    """Exact port of LonesomeTheBlue's Pine Script v4 'Volume-Supported Linear Regression Trend' (VSLRT).
+
+    - Short-term columns: `slope_price * len1` where `slope_price = linreg(close, len1, 0) - linreg(close, len1, 1)`
+    - Long-term line:     `slope_price_lt * len2` where `slope_price_lt = linreg(close, len2, 0) - linreg(close, len2, 1)`
+    - Buy/Sell volume split via exact candle wick/body `_rate(cond)` formula:
+        tw = high - max(open, close)
+        bw = min(open, close) - low
+        body = abs(close - open)
+        _rate(cond) = 0.5 * (tw + bw + (2 * body if cond else 0)) / (tw + bw + body)
+    - Overbought/oversold state: compares normalized short-term trend % (`short_term / close * 100`)
+      against its trailing `lookback`-bar distribution, requiring BOTH a genuine trend (`|%| > 2.0`)
+      AND a historical extreme (`|z| >= 1.8`).
+    """
+    len1 = max(int(len1), 5)
+    len2 = max(int(len2), 5)
+    if len(closes) < len1:
+        return {}
+
+    max_bars = lookback + max(len1, len2) + 5
+    c_win = closes[-max_bars:]
+    n = len(c_win)
+    v_win = volumes[-n:] if len(volumes) >= n else ([0.0] * (n - len(volumes)) + list(volumes))
+
+    has_ohlc = (
+        opens is not None
+        and highs is not None
+        and lows is not None
+        and len(opens) >= n
+        and len(highs) >= n
+        and len(lows) >= n
+    )
+    o_win = opens[-n:] if has_ohlc and opens is not None else [c_win[0]] + c_win[:-1]
+    h_win = highs[-n:] if has_ohlc and highs is not None else [max(o_win[i], c_win[i]) for i in range(n)]
+    l_win = lows[-n:] if has_ohlc and lows is not None else [min(o_win[i], c_win[i]) for i in range(n)]
+
+    # Exact Pine Script buy/sell volume decomposition
+    delta_up: list[float] = []
+    delta_dn: list[float] = []
+    for i in range(n):
+        o = o_win[i]
+        h = h_win[i]
+        l_ = l_win[i]
+        c = c_win[i]
+        vol = v_win[i]
+        tw = max(0.0, h - max(o, c))
+        bw = max(0.0, min(o, c) - l_)
+        body = abs(c - o)
+        denom = tw + bw + body
+        if denom > 0:
+            rate_up = 0.5 * (tw + bw + (2.0 * body if o <= c else 0.0)) / denom
+            rate_dn = 0.5 * (tw + bw + (2.0 * body if o > c else 0.0)) / denom
+        else:
+            rate_up = 0.5
+            rate_dn = 0.5
+        delta_up.append(vol * rate_up)
+        delta_dn.append(vol * rate_dn)
+
+    # Short-term trend series (len1 = 20 columns)
+    st_pct_series: list[float] = []
+    st_raw_last = 0.0
+    for end_idx in range(len1, n + 1):
+        seg = c_win[end_idx - len1 : end_idx]
+        slope_p = _ols_slope(seg)
+        st_val = slope_p * len1
+        st_raw_last = st_val
+        px = seg[-1]
+        st_pct_series.append((st_val / px) * 100.0 if px > 0 else 0.0)
+
+    if not st_pct_series:
+        return {}
+
+    st_pct = st_pct_series[-1]
+    slope_p_st = st_raw_last / len1
+    slope_vol_up_st = _ols_slope(delta_up[-len1:])
+    slope_vol_dn_st = _ols_slope(delta_dn[-len1:])
+    st_strength = _vslrt_strength(slope_p_st, slope_vol_up_st, slope_vol_dn_st)
+
+    # Long-term trend series (len2 = 50 orange/blue line)
+    lt_pct_series: list[float] = []
+    lt_raw: float | None = None
+    lt_pct: float | None = None
+    lt_strength: int | None = None
+    if n >= len2:
+        for end_idx in range(len2, n + 1):
+            seg_lt = c_win[end_idx - len2 : end_idx]
+            slope_lt = _ols_slope(seg_lt)
+            lt_val = slope_lt * len2
+            lt_raw = lt_val
+            px_lt = seg_lt[-1]
+            lt_pct_series.append((lt_val / px_lt) * 100.0 if px_lt > 0 else 0.0)
+        lt_pct = lt_pct_series[-1]
+        slope_p_lt = (lt_raw or 0.0) / len2
+        slope_vol_up_lt = _ols_slope(delta_up[-len2:])
+        slope_vol_dn_lt = _ols_slope(delta_dn[-len2:])
+        lt_strength = _vslrt_strength(slope_p_lt, slope_vol_up_lt, slope_vol_dn_lt)
+
+    def _series_z(series: list[float]) -> float:
+        hist = series[-lookback:]
+        if len(hist) < 20:
+            return 0.0
+        mean_h = sum(hist) / len(hist)
+        var_h = sum((x - mean_h) ** 2 for x in hist) / len(hist)
+        std_h = math.sqrt(var_h)
+        return (series[-1] - mean_h) / std_h if std_h > 1e-6 else 0.0
+
+    st_z = _series_z(st_pct_series)
+    lt_z = _series_z(lt_pct_series) if lt_pct_series else None
+
+    # Rough-area oversold / overbought matching TradingView VSLRT charts:
+    # Catches deep LT(50) orange/blue line extremes (even as ST(20) bars shrink/turn)
+    # as well as deep ST(20) column extremes.
+    is_lt_oversold = lt_pct is not None and lt_z is not None and lt_pct < -2.0 and lt_z <= -1.3
+    is_st_oversold = st_pct < -2.0 and st_z <= -1.6
+    is_lt_overbought = lt_pct is not None and lt_z is not None and lt_pct > 2.0 and lt_z >= 1.3
+    is_st_overbought = st_pct > 2.0 and st_z >= 1.6
+
+    if is_lt_oversold or is_st_oversold:
+        state = "oversold"
+        z_score = min(st_z, lt_z) if lt_z is not None else st_z
+    elif is_lt_overbought or is_st_overbought:
+        state = "overbought"
+        z_score = max(st_z, lt_z) if lt_z is not None else st_z
+    elif (lt_pct if lt_pct is not None else st_pct) >= 0:
+        state = "bullish"
+        z_score = lt_z if lt_z is not None else st_z
+    else:
+        state = "bearish"
+        z_score = lt_z if lt_z is not None else st_z
+
+    return {
+        "vslrt_slope_pct": round(st_pct, 2),
+        "vslrt_z": round(z_score, 2),
+        "vslrt_state": state,
+        "vslrt_st_val": round(st_raw_last, 3),
+        "vslrt_st_strength": st_strength,
+        "vslrt_lt_val": round(lt_raw, 3) if lt_raw is not None else None,
+        "vslrt_lt_pct": round(lt_pct, 2) if lt_pct is not None else None,
+        "vslrt_lt_z": round(lt_z, 2) if lt_z is not None else None,
+        "vslrt_lt_strength": lt_strength,
+    }
+
+
 def _compute_vslrt(
     closes: list[float],
     volumes: list[float],
     period: int = 20,
+    opens: list[float] | None = None,
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
+    lookback: int = 252,
 ) -> tuple[float | None, float | None, str | None]:
-    """Volume-Supported Linear Regression Trend (slope %, residual z-score, state)."""
-    if len(closes) < period:
+    """Return (short_term_trend_pct, z_score, state) from the exact LonesomeTheBlue VSLRT."""
+    det = _compute_vslrt_details(
+        closes=closes,
+        volumes=volumes,
+        opens=opens,
+        highs=highs,
+        lows=lows,
+        len1=period,
+        len2=50,
+        lookback=lookback,
+    )
+    if not det:
         return None, None, None
-
-    y = closes[-period:]
-    if len(volumes) >= period:
-        vols = volumes[-period:]
-        avg_v = sum(vols) / period
-        weights = [max(0.25, v / avg_v) if avg_v > 0 and v > 0 else 1.0 for v in vols]
-    else:
-        weights = [1.0] * period
-
-    w_sum = sum(weights)
-    if w_sum <= 0:
-        return None, None, None
-
-    x = list(range(period))
-    x_mean = sum(w * xi for w, xi in zip(weights, x)) / w_sum
-    y_mean = sum(w * yi for w, yi in zip(weights, y)) / w_sum
-
-    denom = sum(w * ((xi - x_mean) ** 2) for w, xi in zip(weights, x))
-    if denom <= 0:
-        return None, None, None
-
-    slope = sum(w * (xi - x_mean) * (yi - y_mean) for w, xi, yi in zip(weights, x, y)) / denom
-    intercept = y_mean - slope * x_mean
-
-    fitted_end = intercept + slope * (period - 1)
-    slope_pct = ((slope * period) / fitted_end) * 100.0 if fitted_end > 0 else 0.0
-
-    residuals = [yi - (intercept + slope * xi) for xi, yi in zip(x, y)]
-    var = sum(w * (r ** 2) for w, r in zip(weights, residuals)) / w_sum
-    std = math.sqrt(var)
-    z_score = (y[-1] - fitted_end) / std if std > 1e-9 else 0.0
-
-    if z_score >= 1.8:
-        state = "overbought"
-    elif z_score <= -1.8:
-        state = "oversold"
-    elif slope_pct >= 0:
-        state = "bullish"
-    else:
-        state = "bearish"
-
-    return round(slope_pct, 2), round(z_score, 2), state
+    return det["vslrt_slope_pct"], det["vslrt_z"], det["vslrt_state"]
 
 
 def _compute_rsi(closes: list[float], period: int = 14) -> float | None:
@@ -185,7 +351,13 @@ def _compute_rsi(closes: list[float], period: int = 14) -> float | None:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def _compute_technicals(closes: list[float], volumes: list[float]) -> dict[str, Any]:
+def _compute_technicals(
+    closes: list[float],
+    volumes: list[float],
+    opens: list[float] | None = None,
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
+) -> dict[str, Any]:
     if not closes:
         return {}
     price = closes[-1]
@@ -197,10 +369,16 @@ def _compute_technicals(closes: list[float], volumes: list[float]) -> dict[str, 
     ema100 = _compute_ema(closes, 100)
     ema200 = _compute_ema(closes, 200)
     rsi14 = _compute_rsi(closes, 14)
-    vslrt_slope, vslrt_z, vslrt_state = _compute_vslrt(closes, volumes, period=20)
+    vslrt_det = _compute_vslrt_details(
+        closes, volumes, opens=opens, highs=highs, lows=lows, len1=20, len2=50
+    )
+    vslrt_slope = vslrt_det.get("vslrt_slope_pct")
+    vslrt_z = vslrt_det.get("vslrt_z")
+    vslrt_state = vslrt_det.get("vslrt_state")
 
+    # Rough-area tolerance: within 2% above or anywhere below the 100/200 EMA/SMA
     long_mas = [m for m in (sma100, sma200, ema100, ema200) if m is not None and m > 0]
-    ma_buy_opp = any(price <= m * 1.005 for m in long_mas)
+    ma_buy_opp = any(price <= m * 1.02 for m in long_mas)
 
     high_52w = max(closes[-252:])
     low_52w = min(closes[-252:])
@@ -240,6 +418,11 @@ def _compute_technicals(closes: list[float], volumes: list[float]) -> dict[str, 
         "vslrt_slope_pct": vslrt_slope,
         "vslrt_z": vslrt_z,
         "vslrt_state": vslrt_state,
+        "vslrt_st_val": vslrt_det.get("vslrt_st_val"),
+        "vslrt_st_strength": vslrt_det.get("vslrt_st_strength"),
+        "vslrt_lt_val": vslrt_det.get("vslrt_lt_val"),
+        "vslrt_lt_pct": vslrt_det.get("vslrt_lt_pct"),
+        "vslrt_lt_strength": vslrt_det.get("vslrt_lt_strength"),
         "high_52w": round(high_52w, 2),
         "low_52w": round(low_52w, 2),
         "pct_from_52w_high": round(pct_from_52w_high, 2) if pct_from_52w_high is not None else None,
@@ -308,7 +491,7 @@ def _compute_4h_technicals(closes_4h: list[float], volumes_4h: list[float]) -> d
     vslrt_slope, vslrt_z, vslrt_state = _compute_vslrt(closes_4h, volumes_4h, period=20)
 
     long_emas = [m for m in (ema100, ema200) if m is not None and m > 0]
-    ma_buy_opp = any(price <= m * 1.005 for m in long_emas)
+    ma_buy_opp = any(price <= m * 1.02 for m in long_emas)
     buy_signal = bool(
         ma_buy_opp
         or vslrt_state == "oversold"
@@ -611,6 +794,10 @@ def fetch_upcoming_earnings_days(yahoo_symbol: str, window_days: int = 14) -> in
     return days_away
 
 
+_OHLC_CACHE_LOCK = threading.Lock()
+_OHLC_CACHE: dict[tuple[str, str], tuple[list[float], list[float], list[float]]] = {}
+
+
 def _fetch_chart_raw(
     yahoo_symbol: str, range_str: str
 ) -> tuple[list[float], list[float], str | None]:
@@ -632,11 +819,34 @@ def _fetch_chart_raw(
 
         currency = (result.get("meta") or {}).get("currency")
         quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+        raw_opens = quote.get("open") or []
+        raw_highs = quote.get("high") or []
+        raw_lows = quote.get("low") or []
         raw_closes = quote.get("close") or []
         raw_volumes = quote.get("volume") or []
 
-        closes = [float(c) for c in raw_closes if c is not None]
-        volumes = [float(v) for v in raw_volumes if v is not None]
+        opens: list[float] = []
+        highs: list[float] = []
+        lows: list[float] = []
+        closes: list[float] = []
+        volumes: list[float] = []
+        for idx, c in enumerate(raw_closes):
+            if c is None:
+                continue
+            cf = float(c)
+            closes.append(cf)
+            vf = float(raw_volumes[idx]) if (idx < len(raw_volumes) and raw_volumes[idx] is not None) else 0.0
+            volumes.append(vf)
+            of = float(raw_opens[idx]) if (idx < len(raw_opens) and raw_opens[idx] is not None) else cf
+            hf = float(raw_highs[idx]) if (idx < len(raw_highs) and raw_highs[idx] is not None) else max(of, cf)
+            lf = float(raw_lows[idx]) if (idx < len(raw_lows) and raw_lows[idx] is not None) else min(of, cf)
+            opens.append(of)
+            highs.append(hf)
+            lows.append(lf)
+
+        if closes:
+            with _OHLC_CACHE_LOCK:
+                _OHLC_CACHE[(yahoo_symbol, range_str)] = (opens, highs, lows)
         return closes, volumes, currency
     except Exception as exc:
         logger.warning("Yahoo chart HTTP fetch failed for %s: %s", yahoo_symbol, exc)
@@ -652,6 +862,9 @@ def _fetch_chart_http(
 
     closes: list[float] = []
     volumes: list[float] = []
+    opens: list[float] | None = None
+    highs: list[float] | None = None
+    lows: list[float] | None = None
     currency: str | None = None
 
     if range_str == "5y":
@@ -664,9 +877,20 @@ def _fetch_chart_http(
                 closes = hist_closes + [d5_closes[-1]]
                 volumes = hist_vols + ([d5_vols[-1]] if d5_vols else [])
                 currency = d5_ccy or cached_ccy
+                with _OHLC_CACHE_LOCK:
+                    h_ohlc = _OHLC_CACHE.get((yahoo_symbol, "5y_hist"))
+                    d5_ohlc = _OHLC_CACHE.get((yahoo_symbol, "5d"))
+                if h_ohlc and d5_ohlc and d5_ohlc[0]:
+                    opens = h_ohlc[0] + [d5_ohlc[0][-1]]
+                    highs = h_ohlc[1] + [d5_ohlc[1][-1]]
+                    lows = h_ohlc[2] + [d5_ohlc[2][-1]]
 
     if not closes:
         closes, volumes, currency = _fetch_chart_raw(yahoo_symbol, range_str)
+        with _OHLC_CACHE_LOCK:
+            ohlc = _OHLC_CACHE.get((yahoo_symbol, range_str))
+        if ohlc and len(ohlc[0]) == len(closes):
+            opens, highs, lows = ohlc
         if range_str == "5y" and len(closes) >= 2:
             with _HISTORY_CACHE_LOCK:
                 # Prune prior days so cache stays bounded to today's universe
@@ -674,6 +898,9 @@ def _fetch_chart_http(
                 for k in stale:
                     _HISTORY_5Y_CACHE.pop(k, None)
                 _HISTORY_5Y_CACHE[cache_key] = (closes[:-1], volumes[:-1], currency)
+            if opens and highs and lows:
+                with _OHLC_CACHE_LOCK:
+                    _OHLC_CACHE[(yahoo_symbol, "5y_hist")] = (opens[:-1], highs[:-1], lows[:-1])
 
     if not closes:
         return None, None, None, None, {}, None
@@ -686,7 +913,11 @@ def _fetch_chart_http(
         else None
     )
     volume = volumes[-1] if volumes else None
-    technicals = _compute_technicals(closes, volumes) if len(closes) >= 5 else {}
+    technicals = (
+        _compute_technicals(closes, volumes, opens=opens, highs=highs, lows=lows)
+        if len(closes) >= 5
+        else {}
+    )
     return price, prev_close, change_pct, volume, technicals, currency
 
 

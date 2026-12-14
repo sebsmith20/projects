@@ -288,7 +288,17 @@ class TelegramBot:
 
         vslrt_state = t.get("vslrt_state")
         if t.get("vslrt_z") is not None and t.get("vslrt_slope_pct") is not None:
-            lines.append(f"Daily VSLRT: slope {t['vslrt_slope_pct']:+.2f}% | z={t['vslrt_z']:+.2f} ({vslrt_state or 'neutral'})")
+            st_val = t.get("vslrt_st_val")
+            lt_val = t.get("vslrt_lt_val")
+            st_str = t.get("vslrt_st_strength")
+            extra = ""
+            if st_val is not None:
+                lt_part = f", LT(50) {lt_val:+.2f}" if lt_val is not None else ""
+                vol_part = f", vol {st_str:+d}" if st_str is not None else ""
+                extra = f" | ST(20) {st_val:+.2f}{lt_part}{vol_part}"
+            lines.append(
+                f"Daily VSLRT: {t['vslrt_slope_pct']:+.2f}% | z={t['vslrt_z']:+.2f} ({vslrt_state or 'neutral'}){extra}"
+            )
 
         if t4:
             p4_parts: list[str] = []
