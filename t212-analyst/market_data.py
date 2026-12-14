@@ -114,56 +114,108 @@ def _compute_ema(values: list[float], period: int) -> float | None:
     return ema
 
 
+def _ols_slope(values: list[float]) -> float:
+    """Ordinary least squares linear regression slope per bar over `values`."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    x_mean = (n - 1) / 2.0
+    y_mean = sum(values) / n
+    denom = sum((i - x_mean) ** 2 for i in range(n))
+    if denom <= 0:
+        return 0.0
+    num = sum((i - x_mean) * (values[i] - y_mean) for i in range(n))
+    return num / denom
+
+
+def _ema_series(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    if period <= 1 or len(values) < period:
+        return list(values)
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period
+    out = [ema] * period
+    for v in values[period:]:
+        ema = (v * k) + (ema * (1.0 - k))
+        out.append(ema)
+    return out
+
+
 def _compute_vslrt(
     closes: list[float],
     volumes: list[float],
     period: int = 20,
+    smooth: int = 5,
+    lookback: int = 252,
 ) -> tuple[float | None, float | None, str | None]:
-    """Volume-Supported Linear Regression Trend (slope %, residual z-score, state)."""
+    """TradingView-aligned Volume-Supported Linear Regression Trend (VSLRT).
+
+    Computes the EMA-smoothed `period`-bar OLS linear regression trend (as % of price,
+    matching LonesomeTheBlue's `ShortTermTrend = EMA(slope, 5) * len`) and evaluates its
+    historical z-score over the trailing `lookback` bars. A single red candle inside an
+    uptrend will no longer falsely trigger 'oversold' — the smoothed trend itself must be
+    genuinely negative (`< -2.0%`) AND at a historical extreme (`z <= -1.8`).
+    """
     if len(closes) < period:
         return None, None, None
 
-    y = closes[-period:]
-    if len(volumes) >= period:
-        vols = volumes[-period:]
-        avg_v = sum(vols) / period
-        weights = [max(0.25, v / avg_v) if avg_v > 0 and v > 0 else 1.0 for v in vols]
+    # Bound compute to trailing lookback + warmup bars
+    max_bars = lookback + period + smooth + 10
+    c_win = closes[-max_bars:]
+    n = len(c_win)
+
+    raw_slopes_pct: list[float] = []
+    for end_idx in range(period, n + 1):
+        seg = c_win[end_idx - period : end_idx]
+        px = seg[-1]
+        if px > 0:
+            slope = _ols_slope(seg)
+            raw_slopes_pct.append(((slope * period) / px) * 100.0)
+        else:
+            raw_slopes_pct.append(0.0)
+
+    if not raw_slopes_pct:
+        return None, None, None
+
+    smoothed = _ema_series(raw_slopes_pct, smooth)
+    st_trend_pct = smoothed[-1]
+
+    # Volume-support check (directional up/down volume trend over last `period` bars)
+    vol_boost = 1.0
+    if len(volumes) >= period + 1 and len(closes) >= period + 1:
+        c_v = closes[-(period + 1) :]
+        v_v = volumes[-period:]
+        up_vols = [v_v[i] if c_v[i + 1] >= c_v[i] else 0.0 for i in range(period)]
+        dn_vols = [v_v[i] if c_v[i + 1] < c_v[i] else 0.0 for i in range(period)]
+        up_slope = _ols_slope(up_vols)
+        dn_slope = _ols_slope(dn_vols)
+        if st_trend_pct > 0 and up_slope > dn_slope:
+            vol_boost = 1.05
+        elif st_trend_pct < 0 and dn_slope > up_slope:
+            vol_boost = 1.05
+
+    hist = smoothed[-lookback:]
+    if len(hist) >= 20:
+        mean_h = sum(hist) / len(hist)
+        var_h = sum((x - mean_h) ** 2 for x in hist) / len(hist)
+        std_h = math.sqrt(var_h)
+        z_score = ((st_trend_pct - mean_h) / std_h) * vol_boost if std_h > 1e-6 else 0.0
     else:
-        weights = [1.0] * period
+        # Too little history to establish an extreme oscillator band
+        z_score = 0.0
 
-    w_sum = sum(weights)
-    if w_sum <= 0:
-        return None, None, None
-
-    x = list(range(period))
-    x_mean = sum(w * xi for w, xi in zip(weights, x)) / w_sum
-    y_mean = sum(w * yi for w, yi in zip(weights, y)) / w_sum
-
-    denom = sum(w * ((xi - x_mean) ** 2) for w, xi in zip(weights, x))
-    if denom <= 0:
-        return None, None, None
-
-    slope = sum(w * (xi - x_mean) * (yi - y_mean) for w, xi, yi in zip(weights, x, y)) / denom
-    intercept = y_mean - slope * x_mean
-
-    fitted_end = intercept + slope * (period - 1)
-    slope_pct = ((slope * period) / fitted_end) * 100.0 if fitted_end > 0 else 0.0
-
-    residuals = [yi - (intercept + slope * xi) for xi, yi in zip(x, y)]
-    var = sum(w * (r ** 2) for w, r in zip(weights, residuals)) / w_sum
-    std = math.sqrt(var)
-    z_score = (y[-1] - fitted_end) / std if std > 1e-9 else 0.0
-
-    if z_score >= 1.8:
+    # Strict overbought/oversold: requires BOTH a genuine directional trend AND a historical extreme
+    if st_trend_pct > 2.0 and z_score >= 1.8:
         state = "overbought"
-    elif z_score <= -1.8:
+    elif st_trend_pct < -2.0 and z_score <= -1.8:
         state = "oversold"
-    elif slope_pct >= 0:
+    elif st_trend_pct >= 0:
         state = "bullish"
     else:
         state = "bearish"
 
-    return round(slope_pct, 2), round(z_score, 2), state
+    return round(st_trend_pct, 2), round(z_score, 2), state
 
 
 def _compute_rsi(closes: list[float], period: int = 14) -> float | None:
