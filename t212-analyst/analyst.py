@@ -443,9 +443,9 @@ def _select_sector_diversified_focus(
     held_tickers: set[str],
     limit: int = 20,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Select focus tickers ensuring held positions, every sector, and top performers are represented."""
-    def _rank_key(m: dict[str, Any]) -> tuple[int, float, int, float]:
-        is_held = 1 if m.get("t212_ticker") in held_tickers else 0
+    """Select focus tickers balancing live indicator setups across the whole watchlist and held positions."""
+    def _rank_key(m: dict[str, Any]) -> tuple[float, int, float]:
+        is_held = m.get("t212_ticker") in held_tickers
         has_cat = 1 if m.get("catalysts") else 0
         chg = abs(float(m.get("change_pct") or 0.0))
         tech = m.get("technicals") or {}
@@ -455,7 +455,6 @@ def _select_sector_diversified_focus(
         ret1y = float(tech.get("return_1y_pct") or 0.0)
         ret5y = float(tech.get("return_5y_pct") or 0.0)
 
-        # Detect buying opportunity on a strong 5-year compounder or 100/200d MA / VSLRT oversold
         rsi = tech.get("rsi_14")
         pct_52w = tech.get("pct_from_52w_high")
         px = m.get("price")
@@ -469,32 +468,47 @@ def _select_sector_diversified_focus(
             or (pct_52w is not None and float(pct_52w) <= -8.0)
             or (px is not None and sma50 is not None and float(px) < float(sma50))
         )
-        compounder_dip_bonus = 50.0 if (ret5y >= 50.0 and is_pullback) else (25.0 if ma_buy_opp else 0.0)
-        vslrt_bonus = 15.0 if vslrt_state == "oversold" else 0.0
 
-        perf_score = (
-            compounder_dip_bonus
-            + vslrt_bonus
-            + max(ret20d, 0.0) * 1.5
-            + max(ret5d, 0.0) * 1.2
-            + max(ret1y, 0.0) * 0.25
-            + max(ret5y, 0.0) * 0.15
-            + (15.0 if has_cat else 0.0)
-            + chg
+        # Live indicator quality is the primary driver (prevents mega-5y stocks from permanently dominating)
+        indicator_score = 0.0
+        if ma_buy_opp and vslrt_state == "oversold":
+            indicator_score += 90.0
+        else:
+            if ma_buy_opp:
+                indicator_score += 45.0
+            if vslrt_state == "oversold":
+                indicator_score += 40.0
+        if is_held and vslrt_state == "overbought":
+            indicator_score += 50.0  # Highlight held profit-take candidates
+        if ret5y >= 50.0 and is_pullback:
+            indicator_score += 20.0
+
+        # Capped historical return & momentum bonuses so fresh setups rotate in dynamically
+        hist_bonus = (
+            min(max(ret5y, 0.0) * 0.08, 20.0)
+            + min(max(ret1y, 0.0) * 0.12, 15.0)
+            + min(max(ret20d, 0.0) * 0.8, 12.0)
+            + min(max(ret5d, 0.0) * 0.8, 8.0)
         )
-        return (is_held, round(perf_score, 4), has_cat, chg)
+
+        perf_score = indicator_score + hist_bonus + (12.0 if has_cat else 0.0) + min(chg * 1.5, 15.0)
+        return (round(perf_score, 4), has_cat, chg)
 
     ranked = sorted(market_snapshots, key=_rank_key, reverse=True)
     selected: list[dict[str, Any]] = []
     selected_syms: set[str] = set()
 
-    # 1. Always include held positions first
+    # 1. Reserve a bounded slice for top actionable held positions (so 80+ holdings never starve the watchlist)
+    held_cap = min(3, max(1, limit // 3)) if held_tickers else 0
     for m in ranked:
-        if m.get("t212_ticker") in held_tickers and len(selected) < limit:
+        if len(selected) >= held_cap:
+            break
+        if m.get("t212_ticker") in held_tickers:
             selected.append(m)
             selected_syms.add(m["yahoo_symbol"])
 
-    # 2. Group remaining snapshots by sector and pick round-robin
+    # 2. Group remaining snapshots by sector (preferring curated watchlist sectors over generic 'Held Position')
+    # and pick round-robin so every sector's strongest live setup gets full detail
     by_sector: dict[str, list[dict[str, Any]]] = {}
     for m in ranked:
         if m["yahoo_symbol"] in selected_syms:
@@ -502,10 +516,9 @@ def _select_sector_diversified_focus(
         sec = str(m.get("sector") or "Other")
         by_sector.setdefault(sec, []).append(m)
 
-    # Order sectors by their strongest candidate first
     sector_order = sorted(
         by_sector.keys(),
-        key=lambda s: _rank_key(by_sector[s][0]),
+        key=lambda s: (0 if s == "Held Position" else 1, _rank_key(by_sector[s][0])),
         reverse=True,
     )
 
@@ -538,7 +551,7 @@ def _build_llm_prompt(
     compact: bool = False,
 ) -> str:
     held_tickers = {p.get("ticker") for p in positions if p.get("ticker")}
-    focus_limit = 6 if compact else 10
+    focus_limit = 6 if compact else 12
     detailed_snaps, compact_snaps = _select_sector_diversified_focus(
         market_snapshots, held_tickers, limit=focus_limit
     )
@@ -701,12 +714,17 @@ def _build_llm_prompt(
 
     other_watchlist: dict[str, str] = {}
     if not compact:
-        for m in compact_snaps[:16]:
+        # Include ALL remaining curated watchlist stocks so the LLM sees the entire watchlist,
+        # plus up to 12 extra non-watchlist held positions.
+        wl_rem = [m for m in compact_snaps if str(m.get("sector") or "") != "Held Position"]
+        held_rem = [m for m in compact_snaps if str(m.get("sector") or "") == "Held Position"][:12]
+        for m in wl_rem + held_rem:
             t = m.get("technicals") or {}
             sec_short = str(m.get("sector") or "Oth")[:5]
+            t212_tag = str(m.get("t212_ticker") or "")
             parts = [f"{sec_short}:{m.get('change_pct') or 0:+.1f}%"]
-            if t.get("return_5y_pct") is not None:
-                parts.append(f"5y:{t['return_5y_pct']}%")
+            if t212_tag:
+                parts.append(f"id:{t212_tag}")
             if t.get("rsi_14") is not None:
                 parts.append(f"R:{t['rsi_14']}")
             if t.get("vslrt_state") in {"oversold", "overbought"}:
@@ -795,7 +813,7 @@ def _build_llm_prompt(
         "    - `DAILY_DIP_WAIT_4H` (Daily buy, 4h stretched): still a valid Daily BUY, prefer a `LIMIT` order near 4h EMA-20/100 instead of chasing `MARKET`.\n"
         "    - `4H_DIP_ENTRY` (4h dip only, Daily neutral): secondary/lower-conviction setup — prefer Daily setups first, or use a smaller `allocation_pct` / conservative `LIMIT`.\n"
         "    - `WAIT_OVERBOUGHT` or `NEUTRAL`: default to `HOLD` (or patient `LIMIT` near Daily EMA support); do NOT force BUYs without Daily indicator support.\n"
-        "- Diversify BUYs across sectors; compare short-term (`5d%`/`20d%`) vs 5y compounders (`5y%`).\n"
+        "- WHOLE-WATCHLIST DIVERSIFICATION: Evaluate ALL stocks in `focus_tickers` AND `other_watchlist` for BUY, HOLD, and SELL ideas. If the same handful of companies genuinely have the strongest indicator setups, you may suggest them — BUT when candidates have similar/close indicator strength, prefer diversifying into different companies and sectors rather than repeating the same names.\n"
         "- Quality filter (`fund`): avoid value traps (negative rev growth + negative margins + high D/E) even on MA dips.\n"
         "- Hidden concentration (`hiCorr`>=0.80): avoid stacking BUYs highly correlated with current holdings; note in `risk_flags`.\n"
         "- Earnings (`earnIn`<=7d): warn in `risk_flags` and avoid aggressive MARKET buys.\n"
