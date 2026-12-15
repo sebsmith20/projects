@@ -1373,6 +1373,70 @@ def test_4h_and_daily_mtf_buy_timing(tmp_path: Path, monkeypatch) -> None:
     assert '"tf4h":' in prompt
 
 
+def test_whole_watchlist_visible_and_live_indicators_beat_5y_history(tmp_path: Path) -> None:
+    import json as _json
+    from analyst import _build_llm_prompt, _select_sector_diversified_focus
+
+    # 30 generic held positions (including a +2000% 5y stock with NO current dip)
+    held_snaps = [
+        {
+            "yahoo_symbol": f"H{i}",
+            "t212_ticker": f"H{i}_US_EQ",
+            "sector": "Held Position",
+            "price": 100.0,
+            "change_pct": 0.5,
+            "technicals": {"return_5y_pct": 2000.0 if i == 0 else 40.0, "rsi_14": 58.0, "vslrt_state": "bullish"},
+        }
+        for i in range(30)
+    ]
+    # 25 unheld curated watchlist stocks across 5 sectors, with WL0 having a fresh EMA + VSLRT oversold setup
+    sectors = ["Healthcare", "Financials", "Defense & Space", "Energy & Nuclear", "Consumer Staples"]
+    wl_snaps = [
+        {
+            "yahoo_symbol": f"WL{i}",
+            "t212_ticker": f"WL{i}_US_EQ",
+            "sector": sectors[i % len(sectors)],
+            "price": 80.0,
+            "change_pct": -1.2,
+            "technicals": {
+                "return_5y_pct": 35.0,
+                "rsi_14": 34.0 if i == 0 else 52.0,
+                "ma_buy_opp": i == 0,
+                "vslrt_state": "oversold" if i == 0 else "bullish",
+            },
+            "technicals_4h": {},
+        }
+        for i in range(25)
+    ]
+    all_snaps = held_snaps + wl_snaps
+    held_tickers = {s["t212_ticker"] for s in held_snaps}
+
+    selected, _ = _select_sector_diversified_focus(all_snaps, held_tickers=held_tickers, limit=12)
+    sel_syms = {m["yahoo_symbol"] for m in selected}
+    # Fresh live indicator setup WL0 MUST make focus_tickers even with 30 held positions
+    assert "WL0" in sel_syms
+    # All 5 curated watchlist sectors must be represented in focus_tickers
+    assert set(sectors).issubset({m["sector"] for m in selected})
+
+    # _build_llm_prompt must expose ALL 25 curated watchlist stocks (focus_tickers + other_watchlist)
+    settings = _make_settings(tmp_path)
+    positions = [{"ticker": t, "quantity": 1.0, "averagePrice": 90.0, "currentPrice": 100.0, "ppl": 10.0} for t in held_tickers]
+    for m in all_snaps:
+        m.setdefault("technicals_4h", {})
+    prompt = _build_llm_prompt(
+        positions=positions,
+        cash_data={"free": 200.0, "invested": 3000.0, "total": 3200.0},
+        market_snapshots=all_snaps,
+        trigger_reason="Test",
+        settings=settings,
+    )
+    data = _json.loads(prompt.split("DATA:\n", 1)[1])
+    visible = {x["sym"] for x in data["focus_tickers"]} | set(data.get("other_watchlist", {}).keys())
+    for i in range(25):
+        assert f"WL{i}" in visible
+
+
+
 
 
 
