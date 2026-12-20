@@ -117,6 +117,12 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
         # Without ffmpeg, pick the best single-file combined stream
         fmt = "best[vcodec!=none][acodec!=none]/best"
 
+    js_runtimes: dict = {}
+    for rt in ("deno", "node", "bun", "quickjs"):
+        rt_path = shutil.which(rt)
+        if rt_path:
+            js_runtimes[rt] = {"path": rt_path}
+
     base_opts: dict = {
         "outtmpl": out_template,
         "noplaylist": True,
@@ -124,6 +130,9 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
         "no_warnings": True,
         "nocolor": True,
     }
+    if js_runtimes:
+        base_opts["js_runtimes"] = js_runtimes
+
     if settings.ytdlp_cookies_file:
         cookie_path = Path(settings.ytdlp_cookies_file).expanduser()
         if not cookie_path.is_file():
@@ -144,8 +153,17 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
         if "Requested format is not available" not in str(exc):
             raise
         # Retry without any format filter so yt-dlp picks the best available stream automatically
-        with yt_dlp.YoutubeDL(base_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        try:
+            with yt_dlp.YoutubeDL(base_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except Exception as retry_exc:
+            if "Requested format is not available" in str(retry_exc) and not js_runtimes:
+                raise RuntimeError(
+                    "YouTube returned no downloadable formats because no JS runtime (deno/node) "
+                    "was found on PATH. Install Deno (`winget install DenoLand.Deno`), restart your "
+                    "terminal, and run `pip install -U \"yt-dlp[default]\"`."
+                ) from retry_exc
+            raise
 
     video_path = _find_downloaded_video(output_dir)
     if not video_path:
