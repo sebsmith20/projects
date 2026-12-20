@@ -272,6 +272,11 @@ function renderClipsList() {
           ? `<span class="meta-chip failed">RENDER FAILED</span>`
           : "";
 
+      const errorBlock =
+        clip.status === "failed" && clip.error
+          ? `<p class="clip-error mono">${escapeHtml(clip.error)}</p>`
+          : "";
+
       return `
         <article class="clip-card ${selected}" data-clip-id="${clip.id}" role="listitem">
           <div class="clip-card-top">
@@ -282,6 +287,7 @@ function renderClipsList() {
             <span class="score-pill ${scoreHigh}">${clip.virality_score}/100</span>
           </div>
           <p class="clip-reason">${escapeHtml(clip.reason || "Highlight candidate selected for short-form engagement.")}</p>
+          ${errorBlock}
           <div class="clip-footer">
             <div class="clip-meta-tags">
               <span class="meta-chip">${formatTimecode(clip.start_seconds)} → ${formatTimecode(clip.end_seconds)} (${dur}s)</span>

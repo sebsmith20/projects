@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
@@ -127,15 +128,19 @@ def render_tiktok_clip(
         )
 
     if ffmpeg_exe and crop_mode == CropMode.SMART_TRACK and _has_cv2():
-        return _render_smart_track_cv2_ffmpeg(
-            source_path=source_path,
-            output_path=output_path,
-            start_seconds=start_seconds,
-            duration=duration,
-            target_w=target_w,
-            target_h=target_h,
-            ffmpeg_exe=ffmpeg_exe,
-        )
+        try:
+            return _render_smart_track_cv2_ffmpeg(
+                source_path=source_path,
+                output_path=output_path,
+                start_seconds=start_seconds,
+                duration=duration,
+                target_w=target_w,
+                target_h=target_h,
+                ffmpeg_exe=ffmpeg_exe,
+            )
+        except Exception:
+            # OpenCV on Windows can struggle with AV1/VP9 seeking; fall back cleanly to PyAV
+            pass
 
     # Universal PyAV + Pillow (with optional OpenCV face detection) fallback — works even without ffmpeg CLI
     return _render_with_pyav(
@@ -344,6 +349,8 @@ def _render_smart_track_cv2_ffmpeg(
     ffmpeg_cmd = [
         ffmpeg_exe,
         "-y",
+        "-loglevel",
+        "error",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -381,32 +388,40 @@ def _render_smart_track_cv2_ffmpeg(
         "+faststart",
         str(output_path),
     ]
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
 
-    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-    try:
-        for cx in smoothed:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            x1, y1, x2, y2 = clamp_crop_box(cx, window, src_w, src_h)
-            cropped = frame[y1:y2, x1:x2]
-            resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_AREA)
-            assert proc.stdin is not None
-            proc.stdin.write(resized.tobytes())
-    finally:
-        cap.release()
-        if proc.stdin:
-            proc.stdin.close()
-        stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-        ret = proc.wait()
-        if ret != 0:
-            raise RuntimeError(f"FFmpeg smart-track encode failed: {stderr_out[-600:]}")
+    with tempfile.TemporaryFile() as stderr_file:
+        proc = subprocess.Popen(
+            ffmpeg_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        try:
+            for cx in smoothed:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                x1, y1, x2, y2 = clamp_crop_box(cx, window, src_w, src_h)
+                cropped = frame[y1:y2, x1:x2]
+                resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_AREA)
+                assert proc.stdin is not None
+                proc.stdin.write(resized.tobytes())
+        except BrokenPipeError:
+            pass
+        finally:
+            cap.release()
+            if proc.stdin:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            ret = proc.wait()
+            stderr_file.seek(0)
+            stderr_out = stderr_file.read().decode("utf-8", errors="ignore")
+            if ret != 0:
+                raise RuntimeError(f"FFmpeg smart-track encode failed: {stderr_out[-600:]}")
 
     return output_path
 
