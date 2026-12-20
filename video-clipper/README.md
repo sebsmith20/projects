@@ -5,7 +5,7 @@ AI-powered video clipping studio that turns longer **YouTube** and **TikTok** vi
 ## Features
 
 - **YouTube & TikTok Ingestion**: Paste any YouTube or TikTok URL (`yt-dlp`), or upload a local `.mp4`/`.mov`/`.mkv`/`.webm` file.
-- **Gemini Multimodal Highlight Detection**: Uploads a lightweight proxy to `gemini-2.5-flash` to spot punchlines, comedic timing, hooks, and visual reactions — returning ranked clip candidates with virality scores, timestamps, reasoning, and ready-to-paste TikTok captions.
+- **Gemini Multimodal Highlight Detection**: Uploads a lightweight proxy to `gemini-4-hydrogen` to spot punchlines, comedic timing, hooks, and visual reactions — returning ranked clip candidates with virality scores, timestamps, reasoning, and ready-to-paste TikTok captions.
 - **9:16 Smart Face-Tracking Reframer**:
   - `smart_track`: Tracks the active speaker's face (OpenCV Haar cascade) with deadzone hysteresis, exponential smoothing, and instant scene-cut snapping.
   - `center_crop`: Crisp static 9:16 center crop.
@@ -41,7 +41,7 @@ Edit `.env` and add your Gemini API key (free tier available from [Google AI Stu
 
 ```env
 GEMINI_API_KEY=your_actual_key_here
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-4-hydrogen
 ```
 
 > Without a `GEMINI_API_KEY`, the app still works in offline mode using an audio-energy peak fallback so you can test the UI and 9:16 reframer right away.

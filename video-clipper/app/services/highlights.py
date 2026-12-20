@@ -160,31 +160,45 @@ def _detect_with_gemini(
             "google-genai is not installed. Run `pip install -r requirements.txt`."
         ) from exc
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    is_vertex_express = settings.gemini_api_key.startswith("AQ.")
+    client = (
+        genai.Client(vertexai=True, api_key=settings.gemini_api_key)
+        if is_vertex_express
+        else genai.Client(api_key=settings.gemini_api_key)
+    )
     upload_path, is_proxy = _create_analysis_proxy(video_path, work_dir)
     uploaded_file = None
 
     try:
-        uploaded_file = client.files.upload(file=str(upload_path))
-        # Wait until Gemini finishes processing the uploaded video
-        deadline = time.time() + 300
-        while getattr(uploaded_file.state, "name", str(uploaded_file.state)) == "PROCESSING":
-            if time.time() > deadline:
-                raise TimeoutError("Timed out waiting for Gemini to process uploaded video.")
-            time.sleep(2)
-            uploaded_file = client.files.get(name=uploaded_file.name)
-
-        state_name = getattr(uploaded_file.state, "name", str(uploaded_file.state))
-        if state_name == "FAILED":
-            raise RuntimeError("Gemini Files API failed to process the video.")
-
         prompt = _build_prompt(duration_seconds, max_clips, prompt_hint, subtitle_text)
+
+        if is_vertex_express:
+            # Vertex AI Express Mode uses inline video bytes (gemini-4-hydrogen supports up to 256 MB)
+            video_part = types.Part.from_bytes(
+                data=upload_path.read_bytes(),
+                mime_type="video/mp4",
+            )
+            contents = [video_part, prompt]
+        else:
+            uploaded_file = client.files.upload(file=str(upload_path))
+            # Wait until Gemini finishes processing the uploaded video
+            deadline = time.time() + 300
+            while getattr(uploaded_file.state, "name", str(uploaded_file.state)) == "PROCESSING":
+                if time.time() > deadline:
+                    raise TimeoutError("Timed out waiting for Gemini to process uploaded video.")
+                time.sleep(2)
+                uploaded_file = client.files.get(name=uploaded_file.name)
+
+            state_name = getattr(uploaded_file.state, "name", str(uploaded_file.state))
+            if state_name == "FAILED":
+                raise RuntimeError("Gemini Files API failed to process the video.")
+            contents = [uploaded_file, prompt]
+
         response = client.models.generate_content(
             model=settings.gemini_model,
-            contents=[uploaded_file, prompt],
+            contents=contents,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                temperature=0.4,
             ),
         )
         raw_text = (response.text or "").strip()
