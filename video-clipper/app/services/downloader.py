@@ -108,15 +108,23 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
     out_template = str(output_dir / "source.%(ext)s")
     platform = detect_platform(url)
 
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    if has_ffmpeg:
+        fmt = "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best"
+    else:
+        # Without ffmpeg, request a single progressive stream (no merging required)
+        fmt = "best[ext=mp4][height<=1080]/best[ext=mp4]/best"
+
     ydl_opts = {
-        "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best",
-        "merge_output_format": "mp4",
+        "format": fmt,
         "outtmpl": out_template,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "nocolor": True,
     }
+    if has_ffmpeg:
+        ydl_opts["merge_output_format"] = "mp4"
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
