@@ -49,6 +49,12 @@ class Settings(BaseModel):
     max_clip_seconds: int = Field(
         default_factory=lambda: int(os.getenv("MAX_CLIP_SECONDS", "60"))
     )
+    ytdlp_cookies_from_browser: str = Field(
+        default_factory=lambda: os.getenv("YTDLP_COOKIES_FROM_BROWSER", "").strip()
+    )
+    ytdlp_cookies_file: str = Field(
+        default_factory=lambda: os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    )
     target_width: int = 1080
     target_height: int = 1920
 

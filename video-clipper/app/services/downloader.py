@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from app.config import get_ffmpeg_exe
+from app.config import get_ffmpeg_exe, settings
 
 
 @dataclass
@@ -124,6 +124,14 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
         "no_warnings": True,
         "nocolor": True,
     }
+    if settings.ytdlp_cookies_file:
+        cookie_path = Path(settings.ytdlp_cookies_file).expanduser()
+        if not cookie_path.is_file():
+            raise RuntimeError(f"YTDLP_COOKIES_FILE not found: {cookie_path}")
+        base_opts["cookiefile"] = str(cookie_path)
+    elif settings.ytdlp_cookies_from_browser:
+        base_opts["cookiesfrombrowser"] = (settings.ytdlp_cookies_from_browser,)
+
     if ffmpeg_exe:
         base_opts["ffmpeg_location"] = ffmpeg_exe
         base_opts["merge_output_format"] = "mp4"
