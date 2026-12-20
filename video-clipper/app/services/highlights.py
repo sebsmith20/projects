@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from app.config import settings
+from app.config import get_ffmpeg_exe, settings
 from app.models import ClipCandidate, CropMode
 
 HIGHLIGHT_PROMPT_TEMPLATE = """You are an expert short-form viral video editor for TikTok and Reels.
@@ -112,12 +112,13 @@ def _build_prompt(
 def _create_analysis_proxy(video_path: Path, work_dir: Path) -> tuple[Path, bool]:
     """Create a lightweight 360p proxy if ffmpeg is available and file > 18 MB for faster Gemini upload."""
     size_mb = video_path.stat().st_size / (1024 * 1024)
-    if size_mb <= 18.0 or not shutil.which("ffmpeg"):
+    ffmpeg_exe = get_ffmpeg_exe()
+    if size_mb <= 18.0 or not ffmpeg_exe:
         return video_path, False
 
     proxy_path = work_dir / "gemini_proxy.mp4"
     cmd = [
-        "ffmpeg",
+        ffmpeg_exe,
         "-y",
         "-i",
         str(video_path),

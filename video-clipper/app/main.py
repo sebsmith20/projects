@@ -13,7 +13,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import settings
+from app.config import get_ffmpeg_exe, settings
 from app.models import (
     CreateJobRequest,
     CropMode,
@@ -53,7 +53,7 @@ def health_check() -> dict:
         "status": "ok",
         "gemini_configured": gemini_configured,
         "gemini_model": settings.gemini_model,
-        "ffmpeg_available": shutil.which("ffmpeg") is not None,
+        "ffmpeg_available": get_ffmpeg_exe() is not None,
         "opencv_available": importlib.util.find_spec("cv2") is not None,
         "yt_dlp_available": importlib.util.find_spec("yt_dlp") is not None,
     }

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
 
-from app.config import settings
+from app.config import get_ffmpeg_exe, settings
 from app.models import CropMode
 
 
@@ -112,9 +112,9 @@ def render_tiktok_clip(
         raise ValueError("Clip duration must be greater than 0.2 seconds.")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    has_ffmpeg = shutil.which("ffmpeg") is not None
+    ffmpeg_exe = get_ffmpeg_exe()
 
-    if has_ffmpeg and crop_mode in (CropMode.CENTER_CROP, CropMode.BLUR_FIT):
+    if ffmpeg_exe and crop_mode in (CropMode.CENTER_CROP, CropMode.BLUR_FIT):
         return _render_static_with_ffmpeg(
             source_path=source_path,
             output_path=output_path,
@@ -123,9 +123,10 @@ def render_tiktok_clip(
             crop_mode=crop_mode,
             target_w=target_w,
             target_h=target_h,
+            ffmpeg_exe=ffmpeg_exe,
         )
 
-    if has_ffmpeg and crop_mode == CropMode.SMART_TRACK and _has_cv2():
+    if ffmpeg_exe and crop_mode == CropMode.SMART_TRACK and _has_cv2():
         return _render_smart_track_cv2_ffmpeg(
             source_path=source_path,
             output_path=output_path,
@@ -133,6 +134,7 @@ def render_tiktok_clip(
             duration=duration,
             target_w=target_w,
             target_h=target_h,
+            ffmpeg_exe=ffmpeg_exe,
         )
 
     # Universal PyAV + Pillow (with optional OpenCV face detection) fallback — works even without ffmpeg CLI
@@ -164,6 +166,7 @@ def _render_static_with_ffmpeg(
     crop_mode: CropMode,
     target_w: int,
     target_h: int,
+    ffmpeg_exe: str = "ffmpeg",
 ) -> Path:
     if crop_mode == CropMode.CENTER_CROP:
         vf = (
@@ -171,7 +174,7 @@ def _render_static_with_ffmpeg(
             f"crop={target_w}:{target_h},setsar=1"
         )
         cmd = [
-            "ffmpeg",
+            ffmpeg_exe,
             "-y",
             "-ss",
             f"{start_seconds:.3f}",
@@ -206,7 +209,7 @@ def _render_static_with_ffmpeg(
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[outv]"
         )
         cmd = [
-            "ffmpeg",
+            ffmpeg_exe,
             "-y",
             "-ss",
             f"{start_seconds:.3f}",
@@ -280,6 +283,7 @@ def _render_smart_track_cv2_ffmpeg(
     duration: float,
     target_w: int,
     target_h: int,
+    ffmpeg_exe: str = "ffmpeg",
 ) -> Path:
     """Two-pass OpenCV face tracker + FFmpeg high-quality H.264/AAC encoder."""
     import cv2
@@ -338,7 +342,7 @@ def _render_smart_track_cv2_ffmpeg(
 
     # Pass 2: Stream cropped 1080x1920 frames into FFmpeg and mux original audio slice
     ffmpeg_cmd = [
-        "ffmpeg",
+        ffmpeg_exe,
         "-y",
         "-f",
         "rawvideo",

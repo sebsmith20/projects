@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -59,3 +61,19 @@ class Settings(BaseModel):
 
 settings = Settings()
 settings.ensure_dirs()
+
+
+def get_ffmpeg_exe() -> Optional[str]:
+    """Return path to system ffmpeg or bundled imageio-ffmpeg binary if installed."""
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:
+        pass
+    return None

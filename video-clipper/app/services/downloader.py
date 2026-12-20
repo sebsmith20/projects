@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+from app.config import get_ffmpeg_exe
+
 
 @dataclass
 class VideoMetadata:
@@ -108,26 +110,34 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
     out_template = str(output_dir / "source.%(ext)s")
     platform = detect_platform(url)
 
-    has_ffmpeg = shutil.which("ffmpeg") is not None
-    if has_ffmpeg:
-        fmt = "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best"
+    ffmpeg_exe = get_ffmpeg_exe()
+    if ffmpeg_exe:
+        fmt = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
     else:
-        # Without ffmpeg, request a single progressive stream (no merging required)
-        fmt = "best[ext=mp4][height<=1080]/best[ext=mp4]/best"
+        # Without ffmpeg, pick the best single-file combined stream
+        fmt = "best[vcodec!=none][acodec!=none]/best"
 
-    ydl_opts = {
-        "format": fmt,
+    base_opts: dict = {
         "outtmpl": out_template,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "nocolor": True,
     }
-    if has_ffmpeg:
-        ydl_opts["merge_output_format"] = "mp4"
+    if ffmpeg_exe:
+        base_opts["ffmpeg_location"] = ffmpeg_exe
+        base_opts["merge_output_format"] = "mp4"
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    ydl_opts = {**base_opts, "format": fmt}
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except Exception as exc:
+        if "Requested format is not available" not in str(exc):
+            raise
+        # Retry without any format filter so yt-dlp picks the best available stream automatically
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
 
     video_path = _find_downloaded_video(output_dir)
     if not video_path:
