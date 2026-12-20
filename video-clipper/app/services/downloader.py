@@ -115,10 +115,7 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "writesubtitles": True,
-        "writeautomaticsub": True,
-        "subtitleslangs": ["en", "en-US", "en-GB"],
-        "subtitlesformat": "vtt",
+        "nocolor": True,
     }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -132,6 +129,9 @@ def download_from_url(url: str, output_dir: Path) -> VideoMetadata:
     if duration <= 0 and info.get("duration"):
         duration = float(info["duration"])
 
+    # Best-effort subtitle fetch: YouTube often rate-limits captions (HTTP 429),
+    # and Gemini analyzes video + audio directly anyway, so never fail the job on subtitles.
+    _try_download_subtitles(yt_dlp, url, out_template)
     subtitle_text = _read_subtitles_if_present(output_dir)
 
     return VideoMetadata(
@@ -171,6 +171,27 @@ def _find_downloaded_video(directory: Path) -> Optional[Path]:
         if matches:
             return matches[0]
     return None
+
+
+def _try_download_subtitles(yt_dlp_mod, url: str, out_template: str) -> None:
+    """Best-effort subtitle download; silently ignores HTTP 429 and missing captions."""
+    sub_opts = {
+        "skip_download": True,
+        "outtmpl": out_template,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "nocolor": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": ["en"],
+        "subtitlesformat": "vtt",
+    }
+    try:
+        with yt_dlp_mod.YoutubeDL(sub_opts) as ydl:
+            ydl.extract_info(url, download=True)
+    except Exception:
+        pass
 
 
 def _read_subtitles_if_present(directory: Path) -> Optional[str]:
