@@ -21,6 +21,7 @@ from app.models import (
     UpdateClipRequest,
 )
 from app.services.pipeline import create_upload_job, create_url_job, trigger_clip_render
+from app.services.reframer import _has_cv2
 from app.storage import store
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -54,7 +55,7 @@ def health_check() -> dict:
         "gemini_configured": gemini_configured,
         "gemini_model": settings.gemini_model,
         "ffmpeg_available": get_ffmpeg_exe() is not None,
-        "opencv_available": importlib.util.find_spec("cv2") is not None,
+        "opencv_available": _has_cv2(),
         "yt_dlp_available": importlib.util.find_spec("yt_dlp") is not None,
     }
 

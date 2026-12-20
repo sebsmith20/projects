@@ -156,10 +156,18 @@ def render_tiktok_clip(
 
 def _has_cv2() -> bool:
     try:
-        import cv2  # noqa: F401
+        import cv2
 
-        return True
-    except ImportError:
+        if not all(
+            hasattr(cv2, attr)
+            for attr in ("CascadeClassifier", "VideoCapture", "cvtColor", "resize", "data")
+        ):
+            return False
+        haar_dir = getattr(cv2.data, "haarcascades", None)
+        if not haar_dir:
+            return False
+        return (Path(haar_dir) / "haarcascade_frontalface_default.xml").is_file()
+    except Exception:
         return False
 
 
