@@ -1436,17 +1436,173 @@ def test_whole_watchlist_visible_and_live_indicators_beat_5y_history(tmp_path: P
         assert f"WL{i}" in visible
 
 
+def test_rejection_learning_feedback_loop(tmp_path):
+    """Verify rejection reasons, cooldowns, ranking penalties, LLM memory, and Telegram callbacks."""
+    import json as _json
+    from analyst import _build_llm_prompt, _select_sector_diversified_focus
+    from storage import Storage
+    from telegram_bot import TelegramBot
 
+    db = Storage(tmp_path / "rej.db")
+    _, (p1, p2, p3) = db.save_briefing_and_proposals(
+        trigger_reason="Test",
+        summary_markdown="Summary",
+        raw_payload={},
+        ideas=[
+            {
+                "action": "BUY",
+                "t212_ticker": "COST_US_EQ",
+                "yahoo_symbol": "COST",
+                "quantity": 1.0,
+                "order_type": "MARKET",
+                "limit_price": None,
+                "reasoning": "Daily VSLRT oversold dip",
+                "signal_tags": "vslrt_oversold,ma_buy_opp",
+            },
+            {
+                "action": "BUY",
+                "t212_ticker": "COST_US_EQ",
+                "yahoo_symbol": "COST",
+                "quantity": 1.0,
+                "order_type": "MARKET",
+                "limit_price": None,
+                "reasoning": "Another COST dip",
+                "signal_tags": "vslrt_oversold",
+            },
+            {
+                "action": "BUY",
+                "t212_ticker": "SMR_US_EQ",
+                "yahoo_symbol": "SMR",
+                "quantity": 2.0,
+                "order_type": "MARKET",
+                "limit_price": None,
+                "reasoning": "Volatile nuclear dip",
+                "signal_tags": "ma_buy_opp",
+            },
+        ],
+    )
 
+    assert db.reject_proposal(p1, reason="bad_indicators") is True
+    assert db.reject_proposal(p2) is True
+    assert db.set_rejection_reason(p2, "bad_indicators") is True
+    assert db.reject_proposal(p3, reason="dislike_stock") is True
 
+    fb = db.get_rejection_feedback(days=30)
+    assert fb["total_rejected"] == 3
+    assert "COST" in fb["cooled_down_tickers"]  # 2+ rejections
+    assert "SMR" in fb["cooled_down_tickers"]   # dislike_stock -> immediate cooldown
+    assert fb["reason_counts"]["bad_indicators"] == 2
+    assert fb["reason_counts"]["dislike_stock"] == 1
+    assert fb["signal_reject_rates"]["vslrt_oversold"]["reject_rate_pct"] == 100.0
 
+    # Ranking penalty demotes cooled-down COST below fresh NVDA with identical indicators
+    snaps = [
+        {
+            "yahoo_symbol": "COST",
+            "t212_ticker": "COST_US_EQ",
+            "name": "Costco",
+            "sector": "Consumer",
+            "price": 500.0,
+            "change_pct": -1.5,
+            "technicals": {"return_5y_pct": 120.0, "rsi_14": 36.0, "ma_buy_opp": True, "vslrt_state": "oversold"},
+            "technicals_4h": {},
+        },
+        {
+            "yahoo_symbol": "NVDA",
+            "t212_ticker": "NVDA_US_EQ",
+            "name": "Nvidia",
+            "sector": "Consumer",
+            "price": 120.0,
+            "change_pct": -1.5,
+            "technicals": {"return_5y_pct": 120.0, "rsi_14": 36.0, "ma_buy_opp": True, "vslrt_state": "oversold"},
+            "technicals_4h": {},
+        },
+    ]
+    selected, _ = _select_sector_diversified_focus(
+        snaps, held_tickers=set(), limit=1, rejected_penalties={"COST": 80.0}
+    )
+    assert [s["yahoo_symbol"] for s in selected] == ["NVDA"]
 
+    # Prompt includes user_rejection_feedback and LEARN FROM REJECTIONS rule
+    settings = _make_settings(tmp_path)
+    prompt = _build_llm_prompt(
+        positions=[],
+        cash_data={"free": 200.0, "invested": 0.0, "total": 200.0},
+        market_snapshots=snaps,
+        trigger_reason="Test",
+        settings=settings,
+        rejection_feedback=fb,
+    )
+    assert "LEARN FROM REJECTIONS" in prompt
+    payload = _json.loads(prompt.split("DATA:\n", 1)[1])
+    assert "COST" in payload["user_rejection_feedback"]["avoid_cooldown"]
+    assert "SMR" in payload["user_rejection_feedback"]["avoid_cooldown"]
 
+    # TelegramBot: /reject with custom reason, inline reject keyboard, and rreason callback
+    _, (p4, p5) = db.save_briefing_and_proposals(
+        trigger_reason="Test 2",
+        summary_markdown="Summary 2",
+        raw_payload={},
+        ideas=[
+            {
+                "action": "BUY",
+                "t212_ticker": "AAPL_US_EQ",
+                "yahoo_symbol": "AAPL",
+                "quantity": 1.0,
+                "order_type": "MARKET",
+                "limit_price": None,
+                "reasoning": "Test AAPL",
+            },
+            {
+                "action": "BUY",
+                "t212_ticker": "MSFT_US_EQ",
+                "yahoo_symbol": "MSFT",
+                "quantity": 1.0,
+                "order_type": "MARKET",
+                "limit_price": None,
+                "reasoning": "Test MSFT",
+            },
+        ],
+    )
 
+    class _DummyClient:
+        pass
 
+    bot = TelegramBot(
+        bot_token="tok",
+        allowed_chat_id="123",
+        storage=db,
+        client=_DummyClient(),  # type: ignore[arg-type]
+        env="live",
+        settings=settings,
+    )
+    sent: list[tuple[str, Any]] = []
+    bot.send_text = lambda text, reply_markup=None: sent.append((text, reply_markup))  # type: ignore[method-assign]
+    bot._answer_callback_query = lambda cq_id, text="": None  # type: ignore[method-assign]
 
+    # /reject with inline custom reason
+    res_custom = bot._handle_command(f"/reject {p4} VSLRT looked wrong on TradingView")
+    assert "learned: VSLRT looked wrong on TradingView" in res_custom
+    assert db.get_proposal(p4)["rejection_reason"] == "VSLRT looked wrong on TradingView"
 
+    # Inline button reject -> sends 4-button reason keyboard
+    bot._handle_callback_query(
+        {"id": "cq1", "message": {"chat": {"id": "123"}}, "data": f"reject:{p5}"}
+    )
+    assert len(sent) == 1
+    assert "marked REJECTED" in sent[0][0]
+    assert sent[0][1] is not None
+    buttons = [b["callback_data"] for row in sent[0][1]["inline_keyboard"] for b in row]
+    assert f"rreason:{p5}:bad_indicators" in buttons
 
+    # Tap "Indicators off" callback -> saves rejection_reason
+    bot._handle_callback_query(
+        {"id": "cq2", "message": {"chat": {"id": "123"}}, "data": f"rreason:{p5}:bad_indicators"}
+    )
+    assert db.get_proposal(p5)["rejection_reason"] == "bad_indicators"
+    assert "Indicators off" in sent[1][0]
 
-
-
+    # /stats report includes Rejection Learning section
+    stats_text = bot._format_stats_report(None, None, {"executed": {}, "skipped": {}, "by_signal": {}}, rejection_feedback=db.get_rejection_feedback(days=30))
+    assert "Rejection Learning" in stats_text
+    assert "COST" in stats_text

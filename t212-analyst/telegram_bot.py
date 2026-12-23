@@ -53,6 +53,30 @@ def _handle_signal(signum: int, _frame: object) -> None:
     _SHUTDOWN = True
 
 
+_REJECT_REASON_LABELS: dict[str, str] = {
+    "bad_indicators": "Indicators off",
+    "dislike_stock": "Don't want stock (cooldown)",
+    "bad_timing": "Bad timing",
+    "high_risk": "Too risky / size",
+}
+
+
+def _build_reject_reason_keyboard(proposal_id: int) -> dict[str, Any]:
+    """One-tap follow-up buttons so the user can teach the bot why a proposal was rejected."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Indicators off", "callback_data": f"rreason:{proposal_id}:bad_indicators"},
+                {"text": "Don't want stock", "callback_data": f"rreason:{proposal_id}:dislike_stock"},
+            ],
+            [
+                {"text": "Bad timing", "callback_data": f"rreason:{proposal_id}:bad_timing"},
+                {"text": "Too risky / size", "callback_data": f"rreason:{proposal_id}:high_risk"},
+            ],
+        ]
+    }
+
+
 class TelegramBot:
     def __init__(
         self,
@@ -401,6 +425,7 @@ class TelegramBot:
         bench_7d: dict[str, Any] | None,
         bench_30d: dict[str, Any] | None,
         signal_stats: dict[str, Any],
+        rejection_feedback: dict[str, Any] | None = None,
     ) -> str:
         lines = [f"Performance & Signal Stats ({self.env.upper()})"]
 
@@ -437,6 +462,27 @@ class TelegramBot:
                         f"- {tag} ({s['count']}): {s['win_rate_pct']:.0f}% wins | avg {s['avg_ret_pct']:+.2f}%"
                     )
 
+        if rejection_feedback and int(rejection_feedback.get("total_rejected") or 0) > 0:
+            lines.append(f"\nRejection Learning (Last 30d: {rejection_feedback['total_rejected']} rejected):")
+            cooled = rejection_feedback.get("cooled_down_tickers") or []
+            if cooled:
+                lines.append(f"- Cooled-down tickers: {', '.join(cooled[:10])}")
+            rc = rejection_feedback.get("reason_counts") or {}
+            if rc:
+                reason_bits = [
+                    f"{_REJECT_REASON_LABELS.get(k, k)} ({v})"
+                    for k, v in sorted(rc.items(), key=lambda kv: -kv[1])[:4]
+                ]
+                lines.append(f"- Top reasons: {', '.join(reason_bits)}")
+            sig_rates = rejection_feedback.get("signal_reject_rates") or {}
+            high_rej = [
+                f"{tag} ({info['reject_rate_pct']:.0f}% rej of {info['total']})"
+                for tag, info in sig_rates.items()
+                if info.get("total", 0) >= 2 and float(info.get("reject_rate_pct") or 0) >= 50.0
+            ]
+            if high_rej:
+                lines.append(f"- High-reject signals: {', '.join(high_rej)}")
+
         return "\n".join(lines)
 
     def _handle_command(self, text: str) -> str:
@@ -452,10 +498,10 @@ class TelegramBot:
                 "Commands:\n"
                 "/list - Show PENDING trade proposals\n"
                 "/approve <id> - Approve & submit a PENDING proposal\n"
-                "/reject <id> - Reject a PENDING proposal\n"
+                "/reject <id> [reason] - Reject a PENDING proposal (optional note to teach bot)\n"
                 "/portfolio - Deep-dive holdings, weights, sectors, correlation & profit targets\n"
                 "/ticker <SYM> - On-demand technical + fundamentals card\n"
-                "/stats - Portfolio vs SPY benchmark & signal hit-rate attribution\n"
+                "/stats - Portfolio vs SPY benchmark, signal hit-rate & rejection learning\n"
                 "/health - Check monitor heartbeat, last alert & active LLM failover chain\n"
                 "/rescan - Rescan T212 cash pot, positions & market watchlist\n"
                 "/cash - Check latest T212 cash pot & open positions\n"
@@ -566,7 +612,8 @@ class TelegramBot:
                     except Exception:
                         pass
                 sig_stats = compute_signal_attribution(proposals, cur_prices)
-                return self._format_stats_report(bench_7d, bench_30d, sig_stats)
+                rej_fb = self.storage.get_rejection_feedback(days=30)
+                return self._format_stats_report(bench_7d, bench_30d, sig_stats, rejection_feedback=rej_fb)
             except Exception as exc:
                 logger.exception("Error building /stats report.")
                 return f"Failed to build stats: {exc}"
@@ -672,12 +719,18 @@ class TelegramBot:
             return "\n".join(lines)
 
         if cmd == "/reject":
-            if len(parts) != 2 or not parts[1].isdigit():
-                return "Usage: /reject <proposal_id>"
+            if len(parts) < 2 or not parts[1].isdigit():
+                return "Usage: /reject <proposal_id> [optional reason]"
             num = int(parts[1])
+            reason = " ".join(parts[2:]).strip()[:160] if len(parts) > 2 else None
             pid = self.storage.resolve_proposal_id(num)
-            if pid is not None and self.storage.reject_proposal(pid):
-                return f"Proposal #{num} marked REJECTED."
+            if pid is not None and self.storage.reject_proposal(pid, reason=reason):
+                if reason:
+                    return f"Proposal #{num} marked REJECTED (learned: {reason})."
+                return (
+                    f"Proposal #{num} marked REJECTED.\n"
+                    f"Why did you reject it? Tap a reason below (or use /reject {num} <note>) so future scans learn from it:"
+                )
             return f"Could not reject #{num} (not found or not PENDING)."
 
         if cmd == "/approve":
@@ -745,6 +798,29 @@ class TelegramBot:
         if ":" not in data:
             self._answer_callback_query(cq_id)
             return
+
+        if data.startswith("rreason:"):
+            parts = data.split(":", 2)
+            if len(parts) != 3 or not parts[1].isdigit():
+                self._answer_callback_query(cq_id)
+                return
+            pid = int(parts[1])
+            reason = parts[2].strip()[:160]
+            ok = self.storage.set_rejection_reason(pid, reason)
+            label = _REJECT_REASON_LABELS.get(reason, reason)
+            prop = self.storage.get_proposal(pid)
+            num = (prop.get("daily_num") or pid) if prop else pid
+            sym = (prop.get("yahoo_symbol") or prop.get("t212_ticker") or "") if prop else ""
+            if ok:
+                self._answer_callback_query(cq_id, f"Saved: {label}")
+                sym_str = f" ({sym})" if sym else ""
+                self.send_text(
+                    f"Feedback saved for #{num}{sym_str}: {label}. Future scans will learn from this."
+                )
+            else:
+                self._answer_callback_query(cq_id, "Could not save feedback.")
+            return
+
         action, raw_id = data.split(":", 1)
         if action not in {"approve", "reject"} or not raw_id.isdigit():
             self._answer_callback_query(cq_id)
@@ -752,8 +828,14 @@ class TelegramBot:
 
         logger.info("Authorized Telegram inline button: %s %s", action, raw_id)
         self._answer_callback_query(cq_id, f"Processing {action} #{raw_id}...")
+        resolved_pid = self.storage.resolve_proposal_id(int(raw_id)) if action == "reject" else None
         reply = self._handle_command(f"/{action} {raw_id}")
-        self.send_text(reply)
+        reply_markup = (
+            _build_reject_reason_keyboard(resolved_pid)
+            if action == "reject" and resolved_pid is not None and "marked REJECTED" in reply
+            else None
+        )
+        self.send_text(reply, reply_markup=reply_markup)
 
     def poll_once(self, timeout: int = 30) -> None:
         params: dict[str, Any] = {
@@ -792,12 +874,20 @@ class TelegramBot:
                 continue
 
             logger.info("Authorized Telegram command: %s", text)
+            msg_parts = text.strip().split()
+            cmd = msg_parts[0].lower().split("@")[0] if msg_parts else ""
+            reject_pid = (
+                self.storage.resolve_proposal_id(int(msg_parts[1]))
+                if cmd == "/reject" and len(msg_parts) == 2 and msg_parts[1].isdigit()
+                else None
+            )
             reply = self._handle_command(text)
             reply_markup = None
-            cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
             if cmd == "/list":
                 pending = self.storage.list_proposals(status="PENDING", limit=15)
                 reply_markup = build_telegram_inline_keyboard(pending)
+            elif cmd == "/reject" and reject_pid is not None and "marked REJECTED" in reply:
+                reply_markup = _build_reject_reason_keyboard(reject_pid)
             self.send_text(reply, reply_markup=reply_markup)
 
     def run_forever(self) -> None:
