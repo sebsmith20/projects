@@ -269,18 +269,45 @@ def _apply_dynamic_buy_sizing(
     if not buy_ideas:
         return raw
 
-    max_buys = max(1, int(getattr(settings, "max_buy_ideas", 5) or 5))
-    if len(buy_ideas) > max_buys:
-        def _buy_rank(pair: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+    snap_lookup = _build_snapshot_lookup(market_snapshots)
+
+    base_max_buys = max(1, int(getattr(settings, "max_buy_ideas", 5) or 5))
+    burst_max_buys = max(base_max_buys, int(getattr(settings, "max_buy_ideas_burst", 10) or 10))
+    if len(buy_ideas) > base_max_buys:
+        def _is_strong_buy_setup(item: dict[str, Any]) -> bool:
+            snap = snap_lookup.get(str(item.get("t212_ticker") or "")) or snap_lookup.get(
+                str(item.get("yahoo_symbol") or "")
+            )
+            if not snap:
+                return False
+            tech = snap.get("technicals") or {}
+            mtf = str(snap.get("mtf_buy") or tech.get("mtf_buy") or "").upper()
+            if mtf in {"STRONG_BUY_ZONE", "DAILY_DIP_ENTRY"}:
+                return True
+            ma_opp = bool(tech.get("ma_buy_opp"))
+            vslrt = str(tech.get("vslrt_state") or "").lower()
+            rsi = tech.get("rsi_14")
+            if ma_opp and vslrt == "oversold":
+                return True
+            if vslrt == "oversold" and rsi is not None and float(rsi) <= 38.0:
+                return True
+            return False
+
+        def _buy_rank(pair: tuple[int, dict[str, Any]]) -> tuple[int, float, int]:
             idx, item = pair
             try:
                 alloc = float(item.get("allocation_pct") or 0.0)
             except (TypeError, ValueError):
                 alloc = 0.0
-            return (-alloc, idx)
+            strong_flag = 1 if _is_strong_buy_setup(item) else 0
+            return (-strong_flag, -alloc, idx)
 
         ranked_buys = sorted(enumerate(buy_ideas), key=_buy_rank)
-        kept_ids = {id(item) for _, item in ranked_buys[:max_buys]}
+        kept: list[dict[str, Any]] = [item for _, item in ranked_buys[:base_max_buys]]
+        for _, item in ranked_buys[base_max_buys:burst_max_buys]:
+            if _is_strong_buy_setup(item):
+                kept.append(item)
+        kept_ids = {id(item) for item in kept}
         ideas = [
             i for i in ideas
             if str(i.get("action", "")).upper() != "BUY" or id(i) in kept_ids
@@ -288,7 +315,6 @@ def _apply_dynamic_buy_sizing(
         raw["trade_ideas"] = ideas
         buy_ideas = [i for i in ideas if str(i.get("action", "")).upper() == "BUY"]
 
-    snap_lookup = _build_snapshot_lookup(market_snapshots)
     gbpusd_rate = _extract_gbpusd_rate(macro_context)
     free_cash = float(cash_data.get("free", 0.0) or 0.0)
     invested_cash = float(cash_data.get("invested", 0.0) or 0.0)
@@ -770,6 +796,11 @@ def _build_llm_prompt(
     acct_ccy = settings.account_currency if settings else "GBP"
     max_single_pct = settings.max_single_buy_pct if settings else 50.0
     max_buy_ideas = max(1, int(getattr(settings, "max_buy_ideas", 5) or 5)) if settings else 5
+    max_buy_ideas_burst = (
+        max(max_buy_ideas, int(getattr(settings, "max_buy_ideas_burst", 10) or 10))
+        if settings
+        else 10
+    )
     snap_lookup = _build_snapshot_lookup(market_snapshots)
     gbpusd_rate = _extract_gbpusd_rate(macro_context)
     free_cash = float(cash_data.get("free", 0.0) or 0.0)
@@ -862,7 +893,7 @@ def _build_llm_prompt(
         "    - `4H_DIP_ENTRY` (4h dip only, Daily neutral): secondary/lower-conviction setup — prefer Daily setups first, or use a smaller `allocation_pct` / conservative `LIMIT`.\n"
         "    - `WAIT_OVERBOUGHT` or `NEUTRAL`: default to `HOLD` (or patient `LIMIT` near Daily EMA support); do NOT force BUYs without Daily indicator support.\n"
         "- WHOLE-WATCHLIST DIVERSIFICATION: Evaluate ALL stocks in `focus_tickers` AND `other_watchlist` for BUY, HOLD, and SELL ideas. If the same handful of companies genuinely have the strongest indicator setups, you may suggest them — BUT when candidates have similar/close indicator strength, prefer diversifying into different companies and sectors rather than repeating the same names.\n"
-        f"- SHORTLIST CAP (Top {max_buy_ideas} BUYs): After scanning the entire watchlist, condense your BUY suggestions down to AT MOST {max_buy_ideas} highest-conviction picks ranked best-first (plus any profit-taking SELLs).\n"
+        f"- SHORTLIST CAP (Top {max_buy_ideas} BUYs, dynamic up to {max_buy_ideas_burst} + ALWAYS include SELLs): After scanning the entire watchlist, focus on the Top {max_buy_ideas} highest-conviction BUY picks ranked best-first. Dynamically expand up to {max_buy_ideas_burst} BUYs ONLY if there are genuinely strong additional buy setups (e.g., `STRONG_BUY_ZONE` / `DAILY_DIP_ENTRY` with `maBuyOpp` + oversold VSLRT). ALWAYS include any good profit-taking SELL opportunities alongside the BUY list — SELLs do not count toward the BUY cap.\n"
         "- LEARN FROM REJECTIONS (`user_rejection_feedback`): Do NOT re-suggest tickers in `avoid_cooldown` or marked `dislike_stock`; avoid repeating recently rejected tickers unless their indicator setup materially improves; and raise conviction bar on any signal type in `high_reject_signals` (especially rejections marked `bad_indicators` or `bad_timing`).\n"
         "- Quality filter (`fund`): avoid value traps (negative rev growth + negative margins + high D/E) even on MA dips.\n"
         "- Hidden concentration (`hiCorr`>=0.80): avoid stacking BUYs highly correlated with current holdings; note in `risk_flags`.\n"

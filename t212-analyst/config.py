@@ -58,6 +58,7 @@ class Settings:
     profit_take_pct: float = 20.0
     max_position_weight_pct: float = 20.0
     max_buy_ideas: int = 5
+    max_buy_ideas_burst: int = 10
     llm_fallback_model: str = ""
     llm_fallback_base_url: str = ""
     llm_fallback_api_key: str = ""
@@ -120,6 +121,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         profit_take_pct=float(os.getenv("PROFIT_TAKE_PCT", "20.0")),
         max_position_weight_pct=float(os.getenv("MAX_POSITION_WEIGHT_PCT", "20.0")),
         max_buy_ideas=max(1, int(os.getenv("MAX_BUY_IDEAS", "5"))),
+        max_buy_ideas_burst=max(5, int(os.getenv("MAX_BUY_IDEAS_BURST", "10"))),
         llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL", "").strip(),
         llm_fallback_base_url=os.getenv("LLM_FALLBACK_BASE_URL", "").strip(),
         llm_fallback_api_key=os.getenv("LLM_FALLBACK_API_KEY", "").strip(),
