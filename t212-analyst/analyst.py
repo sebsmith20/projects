@@ -269,6 +269,25 @@ def _apply_dynamic_buy_sizing(
     if not buy_ideas:
         return raw
 
+    max_buys = max(1, int(getattr(settings, "max_buy_ideas", 5) or 5))
+    if len(buy_ideas) > max_buys:
+        def _buy_rank(pair: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+            idx, item = pair
+            try:
+                alloc = float(item.get("allocation_pct") or 0.0)
+            except (TypeError, ValueError):
+                alloc = 0.0
+            return (-alloc, idx)
+
+        ranked_buys = sorted(enumerate(buy_ideas), key=_buy_rank)
+        kept_ids = {id(item) for _, item in ranked_buys[:max_buys]}
+        ideas = [
+            i for i in ideas
+            if str(i.get("action", "")).upper() != "BUY" or id(i) in kept_ids
+        ]
+        raw["trade_ideas"] = ideas
+        buy_ideas = [i for i in ideas if str(i.get("action", "")).upper() == "BUY"]
+
     snap_lookup = _build_snapshot_lookup(market_snapshots)
     gbpusd_rate = _extract_gbpusd_rate(macro_context)
     free_cash = float(cash_data.get("free", 0.0) or 0.0)
@@ -750,6 +769,7 @@ def _build_llm_prompt(
 
     acct_ccy = settings.account_currency if settings else "GBP"
     max_single_pct = settings.max_single_buy_pct if settings else 50.0
+    max_buy_ideas = max(1, int(getattr(settings, "max_buy_ideas", 5) or 5)) if settings else 5
     snap_lookup = _build_snapshot_lookup(market_snapshots)
     gbpusd_rate = _extract_gbpusd_rate(macro_context)
     free_cash = float(cash_data.get("free", 0.0) or 0.0)
@@ -842,6 +862,7 @@ def _build_llm_prompt(
         "    - `4H_DIP_ENTRY` (4h dip only, Daily neutral): secondary/lower-conviction setup — prefer Daily setups first, or use a smaller `allocation_pct` / conservative `LIMIT`.\n"
         "    - `WAIT_OVERBOUGHT` or `NEUTRAL`: default to `HOLD` (or patient `LIMIT` near Daily EMA support); do NOT force BUYs without Daily indicator support.\n"
         "- WHOLE-WATCHLIST DIVERSIFICATION: Evaluate ALL stocks in `focus_tickers` AND `other_watchlist` for BUY, HOLD, and SELL ideas. If the same handful of companies genuinely have the strongest indicator setups, you may suggest them — BUT when candidates have similar/close indicator strength, prefer diversifying into different companies and sectors rather than repeating the same names.\n"
+        f"- SHORTLIST CAP (Top {max_buy_ideas} BUYs): After scanning the entire watchlist, condense your BUY suggestions down to AT MOST {max_buy_ideas} highest-conviction picks ranked best-first (plus any profit-taking SELLs).\n"
         "- LEARN FROM REJECTIONS (`user_rejection_feedback`): Do NOT re-suggest tickers in `avoid_cooldown` or marked `dislike_stock`; avoid repeating recently rejected tickers unless their indicator setup materially improves; and raise conviction bar on any signal type in `high_reject_signals` (especially rejections marked `bad_indicators` or `bad_timing`).\n"
         "- Quality filter (`fund`): avoid value traps (negative rev growth + negative margins + high D/E) even on MA dips.\n"
         "- Hidden concentration (`hiCorr`>=0.80): avoid stacking BUYs highly correlated with current holdings; note in `risk_flags`.\n"

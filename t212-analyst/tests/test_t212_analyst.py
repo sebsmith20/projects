@@ -1606,3 +1606,63 @@ def test_rejection_learning_feedback_loop(tmp_path):
     stats_text = bot._format_stats_report(None, None, {"executed": {}, "skipped": {}, "by_signal": {}}, rejection_feedback=db.get_rejection_feedback(days=30))
     assert "Rejection Learning" in stats_text
     assert "COST" in stats_text
+
+
+def test_top_5_buy_shortlist_cap_keeps_highest_conviction_and_preserves_sells(tmp_path):
+    """Verify BUY suggestions are capped to Top 5 highest-conviction picks while preserving SELL/HOLD."""
+    from analyst import _apply_dynamic_buy_sizing, _build_llm_prompt
+
+    settings = _make_settings(tmp_path)
+    assert settings.max_buy_ideas == 5
+
+    snaps = [
+        {
+            "yahoo_symbol": f"STK{i}",
+            "t212_ticker": f"STK{i}_US_EQ",
+            "name": f"Stock {i}",
+            "sector": "Tech",
+            "price": 100.0,
+            "currency": "GBP",
+            "change_pct": -1.0,
+            "technicals": {},
+            "technicals_4h": {},
+        }
+        for i in range(1, 9)
+    ]
+    raw = {
+        "trade_ideas": [
+            {"t212_ticker": f"STK{i}_US_EQ", "yahoo_symbol": f"STK{i}", "action": "BUY", "allocation_pct": float(i * 5), "quantity": 0.0, "order_type": "MARKET", "limit_price": None, "reasoning": f"Buy {i}"}
+            for i in range(1, 9)
+        ]
+        + [
+            {"t212_ticker": "SELL1_US_EQ", "yahoo_symbol": "SELL1", "action": "SELL", "allocation_pct": 0.0, "quantity": 1.0, "order_type": "MARKET", "limit_price": None, "reasoning": "Profit take"},
+            {"t212_ticker": "HOLD1_US_EQ", "yahoo_symbol": "HOLD1", "action": "HOLD", "allocation_pct": 0.0, "quantity": 0.0, "order_type": "MARKET", "limit_price": None, "reasoning": "Hold"},
+        ]
+    }
+
+    sized = _apply_dynamic_buy_sizing(
+        raw=raw,
+        cash_data={"free": 500.0, "invested": 1000.0, "total": 1500.0},
+        market_snapshots=snaps,
+        settings=settings,
+    )
+    buys = [i for i in sized["trade_ideas"] if i["action"] == "BUY"]
+    sells = [i for i in sized["trade_ideas"] if i["action"] == "SELL"]
+    holds = [i for i in sized["trade_ideas"] if i["action"] == "HOLD"]
+
+    assert len(buys) == 5
+    # Highest 5 allocation_pct picks (STK4..STK8) are kept
+    assert {b["yahoo_symbol"] for b in buys} == {"STK4", "STK5", "STK6", "STK7", "STK8"}
+    assert all(b["quantity"] > 0 for b in buys)
+    assert len(sells) == 1
+    assert len(holds) == 1
+
+    prompt = _build_llm_prompt(
+        positions=[],
+        cash_data={"free": 500.0, "invested": 0.0, "total": 500.0},
+        market_snapshots=snaps,
+        trigger_reason="Test",
+        settings=settings,
+    )
+    assert "SHORTLIST CAP (Top 5 BUYs)" in prompt
+
