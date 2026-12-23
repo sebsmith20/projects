@@ -138,6 +138,7 @@ def run_cycle(
     logger.info("Analysis triggered: %s", trigger_reason)
     macro_context = fetch_macro_context()
     todays_proposals = storage.get_todays_proposals(today_utc_prefix)
+    rejection_feedback = storage.get_rejection_feedback(days=30)
     summary_md, raw_payload = generate_briefing(
         settings=settings,
         positions=positions,
@@ -146,6 +147,7 @@ def run_cycle(
         trigger_reason=trigger_reason,
         macro_context=macro_context,
         todays_proposals=todays_proposals,
+        rejection_feedback=rejection_feedback,
     )
 
     local_now = datetime.now(ZoneInfo(settings.market_timezone))

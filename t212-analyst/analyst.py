@@ -442,8 +442,11 @@ def _select_sector_diversified_focus(
     market_snapshots: list[dict[str, Any]],
     held_tickers: set[str],
     limit: int = 20,
+    rejected_penalties: dict[str, float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Select focus tickers balancing live indicator setups across the whole watchlist and held positions."""
+    penalties = rejected_penalties or {}
+
     def _rank_key(m: dict[str, Any]) -> tuple[float, int, float]:
         is_held = m.get("t212_ticker") in held_tickers
         has_cat = 1 if m.get("catalysts") else 0
@@ -491,7 +494,11 @@ def _select_sector_diversified_focus(
             + min(max(ret5d, 0.0) * 0.8, 8.0)
         )
 
-        perf_score = indicator_score + hist_bonus + (12.0 if has_cat else 0.0) + min(chg * 1.5, 15.0)
+        ys = str(m.get("yahoo_symbol") or "")
+        t212 = str(m.get("t212_ticker") or "")
+        rej_pen = max(penalties.get(ys, 0.0), penalties.get(t212, 0.0))
+
+        perf_score = indicator_score + hist_bonus + (12.0 if has_cat else 0.0) + min(chg * 1.5, 15.0) - rej_pen
         return (round(perf_score, 4), has_cat, chg)
 
     ranked = sorted(market_snapshots, key=_rank_key, reverse=True)
@@ -549,11 +556,19 @@ def _build_llm_prompt(
     todays_proposals: list[dict[str, Any]] | None = None,
     settings: Settings | None = None,
     compact: bool = False,
+    rejection_feedback: dict[str, Any] | None = None,
 ) -> str:
     held_tickers = {p.get("ticker") for p in positions if p.get("ticker")}
     focus_limit = 6 if compact else 12
+
+    rejected_penalties: dict[str, float] = {}
+    if rejection_feedback:
+        cooled = set(rejection_feedback.get("cooled_down_tickers") or [])
+        for sym, cnt in (rejection_feedback.get("ticker_counts") or {}).items():
+            rejected_penalties[sym] = 80.0 if sym in cooled else min(45.0, float(cnt) * 20.0)
+
     detailed_snaps, compact_snaps = _select_sector_diversified_focus(
-        market_snapshots, held_tickers, limit=focus_limit
+        market_snapshots, held_tickers, limit=focus_limit, rejected_penalties=rejected_penalties
     )
 
     # Precompute 60-day return correlations against held positions
@@ -795,6 +810,19 @@ def _build_llm_prompt(
     }
     if other_watchlist:
         context["other_watchlist"] = other_watchlist
+    if rejection_feedback and rejection_feedback.get("total_rejected", 0) > 0:
+        high_rej_sigs = {
+            tag: f"{info['reject_rate_pct']:.0f}% rej ({info['rejected']}/{info['rejected'] + info['executed']})"
+            for tag, info in (rejection_feedback.get("signal_reject_rates") or {}).items()
+            if (info["rejected"] + info["executed"]) >= 2 and info["reject_rate_pct"] >= 60.0
+        }
+        rf_payload: dict[str, Any] = {
+            "avoid_cooldown": (rejection_feedback.get("cooled_down_tickers") or [])[:12],
+            "recent": (rejection_feedback.get("recent") or [])[:8],
+        }
+        if high_rej_sigs:
+            rf_payload["high_reject_signals"] = high_rej_sigs
+        context["user_rejection_feedback"] = rf_payload
 
     return (
         "You are a disciplined Trading 212 portfolio risk analyst. Return ONLY valid JSON:\n"
@@ -814,6 +842,7 @@ def _build_llm_prompt(
         "    - `4H_DIP_ENTRY` (4h dip only, Daily neutral): secondary/lower-conviction setup — prefer Daily setups first, or use a smaller `allocation_pct` / conservative `LIMIT`.\n"
         "    - `WAIT_OVERBOUGHT` or `NEUTRAL`: default to `HOLD` (or patient `LIMIT` near Daily EMA support); do NOT force BUYs without Daily indicator support.\n"
         "- WHOLE-WATCHLIST DIVERSIFICATION: Evaluate ALL stocks in `focus_tickers` AND `other_watchlist` for BUY, HOLD, and SELL ideas. If the same handful of companies genuinely have the strongest indicator setups, you may suggest them — BUT when candidates have similar/close indicator strength, prefer diversifying into different companies and sectors rather than repeating the same names.\n"
+        "- LEARN FROM REJECTIONS (`user_rejection_feedback`): Do NOT re-suggest tickers in `avoid_cooldown` or marked `dislike_stock`; avoid repeating recently rejected tickers unless their indicator setup materially improves; and raise conviction bar on any signal type in `high_reject_signals` (especially rejections marked `bad_indicators` or `bad_timing`).\n"
         "- Quality filter (`fund`): avoid value traps (negative rev growth + negative margins + high D/E) even on MA dips.\n"
         "- Hidden concentration (`hiCorr`>=0.80): avoid stacking BUYs highly correlated with current holdings; note in `risk_flags`.\n"
         "- Earnings (`earnIn`<=7d): warn in `risk_flags` and avoid aggressive MARKET buys.\n"
@@ -1025,6 +1054,7 @@ def generate_briefing(
     trigger_reason: str,
     macro_context: dict[str, Any] | None = None,
     todays_proposals: list[dict[str, Any]] | None = None,
+    rejection_feedback: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Run LLM (with automatic model/provider failover, or deterministic fallback) and return (markdown, raw_dict)."""
     name_map = _build_name_map(market_snapshots)
@@ -1041,6 +1071,7 @@ def generate_briefing(
         macro_context=macro_context,
         todays_proposals=todays_proposals,
         settings=settings,
+        rejection_feedback=rejection_feedback,
     )
     compact_prompt: str | None = None
     candidates = _build_llm_candidates(settings)

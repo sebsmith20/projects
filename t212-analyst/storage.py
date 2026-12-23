@@ -91,7 +91,8 @@ class Storage:
                     estimated_cost REAL,
                     account_currency TEXT,
                     entry_price REAL,
-                    signal_tags TEXT
+                    signal_tags TEXT,
+                    rejection_reason TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS benchmark_snapshots (
@@ -119,6 +120,7 @@ class Storage:
                 "ALTER TABLE trade_proposals ADD COLUMN account_currency TEXT;",
                 "ALTER TABLE trade_proposals ADD COLUMN entry_price REAL;",
                 "ALTER TABLE trade_proposals ADD COLUMN signal_tags TEXT;",
+                "ALTER TABLE trade_proposals ADD COLUMN rejection_reason TEXT;",
             ):
                 try:
                     conn.execute(alter_sql)
@@ -501,18 +503,118 @@ class Storage:
                 ),
             )
 
-    def reject_proposal(self, proposal_id: int) -> bool:
+    def reject_proposal(self, proposal_id: int, reason: str | None = None) -> bool:
         now = utc_now_iso()
+        clean_reason = reason.strip()[:160] if reason and reason.strip() else None
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE trade_proposals
-                SET status = 'REJECTED', updated_at = ?
+                SET status = 'REJECTED', updated_at = ?, rejection_reason = COALESCE(?, rejection_reason)
                 WHERE id = ? AND status = 'PENDING'
                 """,
-                (now, proposal_id),
+                (now, clean_reason, proposal_id),
             )
             return cur.rowcount == 1
+
+    def set_rejection_reason(self, proposal_id: int, reason: str) -> bool:
+        now = utc_now_iso()
+        clean_reason = reason.strip()[:160]
+        if not clean_reason:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE trade_proposals
+                SET rejection_reason = ?, updated_at = ?
+                WHERE id = ? AND status = 'REJECTED'
+                """,
+                (clean_reason, now, proposal_id),
+            )
+            return cur.rowcount == 1
+
+    def get_rejection_feedback(self, days: int = 30) -> dict[str, Any]:
+        """Summarize recent user rejections so the bot learns which tickers and signals to avoid."""
+        now_dt = datetime.now(timezone.utc)
+        cutoff = (now_dt - timedelta(days=days)).isoformat()
+        cutoff_14d = (now_dt - timedelta(days=14)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, t212_ticker, yahoo_symbol, action, status, signal_tags, rejection_reason, updated_at
+                FROM trade_proposals
+                WHERE status IN ('REJECTED', 'EXECUTED') AND updated_at >= ?
+                ORDER BY id DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        rejected_rows = [dict(r) for r in rows if r["status"] == "REJECTED"]
+        ticker_counts_30d: dict[str, int] = {}
+        ticker_counts_14d: dict[str, int] = {}
+        reason_counts: dict[str, int] = {}
+        cooled_down: set[str] = set()
+        recent: list[dict[str, Any]] = []
+
+        for r in rejected_rows:
+            sym = str(r.get("yahoo_symbol") or r.get("t212_ticker") or "").strip()
+            t212 = str(r.get("t212_ticker") or "").strip()
+            reason = str(r.get("rejection_reason") or "unspecified").strip()
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+
+            for key in {k for k in (sym, t212) if k}:
+                ticker_counts_30d[key] = ticker_counts_30d.get(key, 0) + 1
+                if str(r.get("updated_at") or "") >= cutoff_14d:
+                    ticker_counts_14d[key] = ticker_counts_14d.get(key, 0) + 1
+                    if ticker_counts_14d[key] >= 2:
+                        cooled_down.add(key)
+                if reason == "dislike_stock":
+                    cooled_down.add(key)
+
+            if len(recent) < 12:
+                recent.append(
+                    {
+                        "sym": sym or t212,
+                        "t212": t212,
+                        "act": r.get("action"),
+                        "reason": reason,
+                        "signals": r.get("signal_tags") or "",
+                        "date": str(r.get("updated_at") or "")[:10],
+                    }
+                )
+
+        # Compute per-signal rejection rate across EXECUTED + REJECTED proposals
+        sig_counts: dict[str, dict[str, int]] = {}
+        for r in rows:
+            raw_tags = str(r["signal_tags"] or "").strip()
+            if not raw_tags:
+                continue
+            st = str(r["status"])
+            for tag in [t.strip() for t in raw_tags.split(",") if t.strip()]:
+                bucket = sig_counts.setdefault(tag, {"executed": 0, "rejected": 0})
+                if st == "EXECUTED":
+                    bucket["executed"] += 1
+                elif st == "REJECTED":
+                    bucket["rejected"] += 1
+
+        signal_reject_rates: dict[str, dict[str, Any]] = {}
+        for tag, c in sorted(sig_counts.items()):
+            tot = c["executed"] + c["rejected"]
+            if tot > 0:
+                signal_reject_rates[tag] = {
+                    "executed": c["executed"],
+                    "rejected": c["rejected"],
+                    "reject_rate_pct": round((c["rejected"] / tot) * 100.0, 1),
+                }
+
+        return {
+            "total_rejected": len(rejected_rows),
+            "recent": recent,
+            "ticker_counts": ticker_counts_30d,
+            "cooled_down_tickers": sorted(cooled_down),
+            "reason_counts": reason_counts,
+            "signal_reject_rates": signal_reject_rates,
+        }
 
     def expire_pending_proposals(self) -> int:
         """Expire all currently PENDING proposals (used on manual /rescan)."""
