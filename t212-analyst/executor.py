@@ -13,7 +13,7 @@ from typing import Any
 
 from config import configure_logging, load_settings
 from storage import Storage
-from t212_client import OrderUncertainError, Trading212Client, Trading212Error
+from t212_client import OrderUncertainError, RateLimitError, Trading212Client, Trading212Error
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +145,18 @@ def approve_and_execute(
         print(
             f"\n[CRITICAL] {exc}\n"
             f"Proposal #{proposal_id} marked FAILED to prevent duplicate submission."
+        )
+        return False
+
+    except RateLimitError as exc:
+        storage.mark_proposal_result(
+            proposal_id,
+            status="PENDING",
+            response_payload={"rate_limited": str(exc)},
+        )
+        print(
+            f"Trading 212 rate limit (429) hit for proposal #{proposal_id}. "
+            "Order was NOT placed; proposal remains PENDING so you can retry shortly."
         )
         return False
 

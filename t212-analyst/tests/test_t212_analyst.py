@@ -1708,3 +1708,103 @@ def test_top_5_buy_shortlist_cap_keeps_highest_conviction_and_preserves_sells(tm
     )
     assert "SHORTLIST CAP (Top 5 BUYs, dynamic up to 10 + ALWAYS include SELLs)" in prompt
 
+
+def test_order_429_auto_retries_and_preserves_pending_when_exhausted(tmp_path, monkeypatch):
+    """Verify HTTP 429 on POST orders auto-retries safely, and reverts to PENDING if exhausted."""
+    from executor import approve_and_execute
+    from storage import Storage
+    from t212_client import RateLimitError, Trading212Client
+    from telegram_bot import TelegramBot
+
+    # Speed up sleeps in test
+    monkeypatch.setattr("t212_client.time.sleep", lambda _s: None)
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict | None = None, text: str = "", headers: dict | None = None):
+            self.status_code = status_code
+            self._body = body or {}
+            self.text = text or (str(body) if body else "")
+            self.headers = headers or {}
+            self.ok = 200 <= status_code < 300
+
+        def json(self):
+            return self._body
+
+    # 1) First call 429, second call 200 -> succeeds automatically
+    calls = {"n": 0}
+
+    class _SessionRetrySuccess:
+        def __init__(self):
+            self.headers = {}
+            self.auth = None
+
+        def get(self, url, timeout=15.0):
+            if "instruments" in url:
+                return _Resp(200, [{"ticker": "NVDA_US_EQ", "minTradeQuantity": 0.001}])
+            return _Resp(200, [])
+
+        def post(self, url, json=None, timeout=15.0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _Resp(
+                    429,
+                    text='{"code":"BusinessException","context":{"type":"TooManyRequests"},"errorMessage":"too many requests"}',
+                    headers={"Retry-After": "1"},
+                )
+            return _Resp(200, {"id": 99901, "status": "NEW"})
+
+    client_ok = Trading212Client("k", "s", session=_SessionRetrySuccess())
+    res = client_ok.place_limit_order("NVDA_US_EQ", 0.5, 120.0)
+    assert res["id"] == 99901
+    assert calls["n"] == 2
+
+    # 2) All 3 attempts return 429 -> raises RateLimitError, executor keeps proposal PENDING, Telegram gives friendly guide
+    class _SessionAlways429:
+        def __init__(self):
+            self.headers = {}
+            self.auth = None
+
+        def get(self, url, timeout=15.0):
+            if "instruments" in url:
+                return _Resp(200, [{"ticker": "NVDA_US_EQ", "minTradeQuantity": 0.001}])
+            return _Resp(200, [])
+
+        def post(self, url, json=None, timeout=15.0):
+            return _Resp(
+                429,
+                text='{"code":"BusinessException","context":{"type":"TooManyRequests"},"errorMessage":"too many requests"}',
+            )
+
+    db = Storage(tmp_path / "rl.db")
+    _, (pid,) = db.save_briefing_and_proposals(
+        trigger_reason="Test 429",
+        summary_markdown="Summary",
+        raw_payload={},
+        ideas=[
+            {
+                "action": "BUY",
+                "t212_ticker": "NVDA_US_EQ",
+                "yahoo_symbol": "NVDA",
+                "quantity": 0.5,
+                "order_type": "LIMIT",
+                "limit_price": 120.0,
+                "reasoning": "Test limit order",
+            }
+        ],
+    )
+    client_429 = Trading212Client("k", "s", session=_SessionAlways429())
+    settings = _make_settings(tmp_path)
+    bot = TelegramBot(
+        bot_token="tok",
+        allowed_chat_id="123",
+        storage=db,
+        client=client_429,
+        env="live",
+        settings=settings,
+    )
+    reply = bot._handle_command(f"/approve {pid}")
+    assert "RATE LIMITED" in reply
+    assert "still PENDING" in reply
+    assert db.get_proposal(pid)["status"] == "PENDING"
+
+
