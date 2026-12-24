@@ -769,6 +769,15 @@ class TelegramBot:
                     "tap Buy, and complete the one-time Appropriateness Assessment quiz — or /reject "
                     "this proposal."
                 )
+            if updated.get("status") == "PENDING" and (
+                "rate_limited" in err_raw or "TooManyRequests" in err_raw or "(429)" in err_raw
+            ):
+                dname = self._display_name(updated, names)
+                return (
+                    f"RATE LIMITED #{num} ({dname}):\n"
+                    "Trading 212 temporarily rate-limited order submissions (HTTP 429) even after auto-retry.\n"
+                    f"Proposal #{num} is still PENDING (not lost) — wait ~10 seconds and tap Approve or send /approve {num} again."
+                )
             return (
                 f"FAILED #{num} (status={updated['status']}):\n"
                 f"{err_raw}"

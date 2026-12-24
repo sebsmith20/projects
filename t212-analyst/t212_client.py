@@ -23,6 +23,10 @@ class OrderUncertainError(Trading212Error):
     """Raised when an order POST times out or drops; NEVER blindly retry."""
 
 
+class RateLimitError(Trading212Error):
+    """Raised when Trading 212 explicitly rejects a request with HTTP 429 (TooManyRequests)."""
+
+
 class EndpointRateLimiter:
     """Thread-safe minimum-interval rate limiter per endpoint bucket."""
 
@@ -50,7 +54,7 @@ class Trading212Client:
         "positions": 1.0,       # max 1 req / 1s
         "account_cash": 5.0,    # max 1 req / 5s
         "orders_list": 5.0,     # max 1 req / 5s
-        "orders_place": 1.0,    # conservative 1 req / 1s
+        "orders_place": 2.0,    # conservative 1 req / 2s for market/limit orders
         "instruments": 50.0,    # max 1 req / 50s
     }
 
@@ -237,23 +241,71 @@ class Trading212Client:
             )
         return qty
 
-    def _post_order(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Submit an order POST without automatic retries on network errors to prevent duplicates."""
-        url = f"{self.base_url}{path}"
-        self._limiter.wait("orders_place", self.RATE_LIMITS_SEC["orders_place"])
-        try:
-            resp = self.session.post(url, json=payload, timeout=self.timeout)
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            raise OrderUncertainError(
-                f"Network error/timeout submitting order to {path}: {exc}. "
-                "Do NOT auto-retry; check open orders in Trading 212 before re-submitting."
-            ) from exc
+    @staticmethod
+    def _parse_rate_limit_wait(resp: requests.Response, default_wait: float) -> float:
+        """Compute sleep duration from Retry-After or Trading 212's x-ratelimit-reset epoch header."""
+        headers = getattr(resp, "headers", None) or {}
+        retry_after = headers.get("Retry-After") or headers.get("retry-after")
+        if retry_after is not None:
+            try:
+                val = float(retry_after)
+                if val > 0:
+                    return max(1.0, min(val, 15.0))
+            except (TypeError, ValueError):
+                pass
+        reset_raw = headers.get("x-ratelimit-reset") or headers.get("X-RateLimit-Reset")
+        if reset_raw is not None:
+            try:
+                delta = float(reset_raw) - time.time() + 0.5
+                if delta > 0:
+                    return max(1.0, min(delta, 15.0))
+            except (TypeError, ValueError):
+                pass
+        return max(1.0, min(default_wait, 15.0))
 
-        if not resp.ok:
-            raise Trading212Error(
-                f"POST {path} rejected ({resp.status_code}): {resp.text[:400]}"
-            )
-        return dict(resp.json()) if resp.text else {}
+    def _post_order(
+        self, path: str, payload: dict[str, Any], max_429_retries: int = 3
+    ) -> dict[str, Any]:
+        """Submit an order POST.
+
+        NEVER retries on network timeout/connection errors (raises OrderUncertainError to
+        prevent duplicate orders). Safely retries on HTTP 429 (TooManyRequests) because
+        Trading 212 explicitly rejected the request pre-execution.
+        """
+        url = f"{self.base_url}{path}"
+        last_err = ""
+        for attempt in range(1, max_429_retries + 1):
+            self._limiter.wait("orders_place", self.RATE_LIMITS_SEC["orders_place"])
+            try:
+                resp = self.session.post(url, json=payload, timeout=self.timeout)
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                raise OrderUncertainError(
+                    f"Network error/timeout submitting order to {path}: {exc}. "
+                    "Do NOT auto-retry; check open orders in Trading 212 before re-submitting."
+                ) from exc
+
+            if resp.status_code == 429:
+                last_err = f"POST {path} rejected (429): {resp.text[:400]}"
+                if attempt < max_429_retries:
+                    wait_sec = self._parse_rate_limit_wait(resp, default_wait=2.0 * attempt)
+                    logger.warning(
+                        "429 Rate limited on POST %s (attempt %d/%d). Waiting %.1fs before safe retry.",
+                        path,
+                        attempt,
+                        max_429_retries,
+                        wait_sec,
+                    )
+                    time.sleep(wait_sec)
+                    continue
+                raise RateLimitError(last_err)
+
+            if not resp.ok:
+                raise Trading212Error(
+                    f"POST {path} rejected ({resp.status_code}): {resp.text[:400]}"
+                )
+            return dict(resp.json()) if resp.text else {}
+
+        raise RateLimitError(last_err or f"POST {path} rejected (429): too many requests")
 
     def _submit_with_precision_fallback(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Submit order; if 400 quantity-precision-mismatch is returned, truncate to allowed decimals."""
