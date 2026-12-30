@@ -1092,7 +1092,12 @@ def _build_llm_candidates(settings: Settings) -> list[tuple[str, str, str]]:
 
     # Built-in Google AI Studio same-key failover when a Gemini model returns 503 high demand / 429
     if "generativelanguage.googleapis.com" in (settings.llm_base_url or "").lower():
-        for backup_model in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"):
+        for backup_model in (
+            "gemini-3.8-flash",
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+        ):
             _add(settings.llm_base_url, settings.llm_api_key, backup_model)
 
     return candidates
@@ -1128,14 +1133,17 @@ def generate_briefing(
     compact_prompt: str | None = None
     candidates = _build_llm_candidates(settings)
     last_error = ""
+    per_model_errors: list[str] = []
 
     for cand_idx, (base_url, api_key, model_name) in enumerate(candidates):
         used_compact = False
         active_prompt = prompt
+        ml = model_name.lower()
         is_gemini_thinking = (
-            "gemini-4" in model_name.lower() or "gemini-3" in model_name.lower()
+            "gemini-4" in ml or "gemini-3" in ml or "gemini-helium" in ml
         )
         max_attempts = 2 if len(candidates) > 1 else 3
+        model_short_err = ""
 
         for attempt in range(1, max_attempts + 1):
             try:
@@ -1178,6 +1186,7 @@ def generate_briefing(
                     return _format_briefing_markdown(raw, name_map), raw
 
                 last_error = f"{model_name} HTTP {resp.status_code}: {resp.text[:160]}"
+                model_short_err = f"{model_name}:{resp.status_code}"
                 if resp.status_code == 413 and not used_compact:
                     logger.warning(
                         "LLM %s returned HTTP 413 (request too large); retrying with compact prompt.",
@@ -1194,6 +1203,7 @@ def generate_briefing(
                             todays_proposals=todays_proposals,
                             settings=settings,
                             compact=True,
+                            rejection_feedback=rejection_feedback,
                         )
                     active_prompt = compact_prompt
                     continue
@@ -1210,12 +1220,16 @@ def generate_briefing(
                     time.sleep(wait_sec)
                     continue
                 break
-            except requests.RequestException as exc:
+            except (requests.RequestException, ValueError, KeyError) as exc:
                 last_error = f"{model_name}: {exc}"
-                if attempt < max_attempts:
+                model_short_err = f"{model_name}:{type(exc).__name__}"
+                if isinstance(exc, requests.RequestException) and attempt < max_attempts:
                     time.sleep(attempt * 3)
                     continue
                 break
+
+        if model_short_err:
+            per_model_errors.append(model_short_err)
 
         if cand_idx + 1 < len(candidates):
             next_model = candidates[cand_idx + 1][2]
@@ -1226,12 +1240,13 @@ def generate_briefing(
                 next_model,
             )
 
-    logger.error("All LLM candidates unavailable (%s); using fallback briefing.", last_error)
+    summary_err = ", ".join(per_model_errors) if per_model_errors else last_error[:120]
+    logger.error("All LLM candidates unavailable (%s | last=%s); using fallback briefing.", summary_err, last_error)
     raw = _fallback_rule_based_analysis(positions, cash_data, market_snapshots, trigger_reason)
     cleaned_flags = [
         f for f in raw.get("risk_flags", []) if "LLM_API_KEY not set" not in f
     ]
-    raw["risk_flags"] = [f"LLM temporarily unavailable ({last_error[:120]}); fallback summary used."] + cleaned_flags
+    raw["risk_flags"] = [f"LLM temporarily unavailable ({summary_err[:160]}); fallback summary used."] + cleaned_flags
     return _format_briefing_markdown(raw, name_map), raw
 
 
