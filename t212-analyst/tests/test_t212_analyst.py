@@ -1808,3 +1808,53 @@ def test_order_429_auto_retries_and_preserves_pending_when_exhausted(tmp_path, m
     assert db.get_proposal(pid)["status"] == "PENDING"
 
 
+def test_gemini_failover_chain_excludes_retired_2_5_and_summarizes_all_errors(tmp_path, monkeypatch):
+    """Verify gemini-2.5-flash-lite is replaced by active models and fallback flag lists every model's status."""
+    from dataclasses import replace
+    from analyst import _build_llm_candidates, generate_briefing
+
+    monkeypatch.setattr("analyst.time.sleep", lambda _s: None)
+    base_settings = _make_settings(tmp_path)
+    settings = replace(
+        base_settings,
+        llm_api_key="test-key",
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        llm_model="gemini-4-neon",
+    )
+
+    models = [m for _, _, m in _build_llm_candidates(settings)]
+    assert "gemini-2.5-flash-lite" not in models
+    assert models == [
+        "gemini-4-neon",
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+    ]
+
+    class _FakeResp:
+        def __init__(self, code: int):
+            self.status_code = code
+            self.ok = False
+            self.text = f"err {code}"
+
+    def _fake_post(url, headers=None, json=None, timeout=150):
+        m = (json or {}).get("model", "")
+        if m == "gemini-4-neon":
+            return _FakeResp(503)
+        return _FakeResp(429)
+
+    monkeypatch.setattr("analyst.requests.post", _fake_post)
+    _md, raw = generate_briefing(
+        settings=settings,
+        positions=[],
+        cash_data={"free": 10.0, "invested": 0.0, "total": 10.0},
+        market_snapshots=[],
+        trigger_reason="Test",
+    )
+    flag = raw["risk_flags"][0]
+    assert "gemini-4-neon:503" in flag
+    assert "gemini-helium:429" in flag
+
+
+
